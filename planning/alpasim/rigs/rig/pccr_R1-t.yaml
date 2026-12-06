@@ -1,0 +1,342 @@
+# @package _global_
+# PCCR R1-t on AlpaSim's nuPlan track (planning/alpasim/make_pccr_rigs.py)
+runtime:
+  simulation_config:
+    cameras:
+    - logical_id: CAM_F0
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+    - logical_id: CAM_B0
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+    - logical_id: CAM_L0
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+    - logical_id: CAM_R0
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+    - logical_id: CAM_R1
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+    - logical_id: CAM_L1
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+    - logical_id: CAM_R2
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+    - logical_id: CAM_L2
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+  extra_cameras:
+  - logical_id: CAM_F0
+    rig_to_camera:
+      translation_m:
+      - 3.821
+      - -0.0
+      - 0.4615
+      rotation_xyzw:
+      - -0.5
+      - 0.5
+      - -0.5
+      - 0.5
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 1506.8982
+        - 1506.8982
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920
+  - logical_id: CAM_B0
+    rig_to_camera:
+      translation_m:
+      - -0.879
+      - -0.0
+      - 0.8015
+      rotation_xyzw:
+      - 0.5
+      - 0.5
+      - -0.5
+      - -0.5
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 1506.8982
+        - 1506.8982
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920
+  - logical_id: CAM_L0
+    rig_to_camera:
+      translation_m:
+      - 2.171
+      - 0.95
+      - 0.5815
+      rotation_xyzw:
+      - -0.6484594
+      - 0.28195817
+      - -0.28195817
+      - 0.6484594
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 1506.8982
+        - 1506.8982
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920
+  - logical_id: CAM_R0
+    rig_to_camera:
+      translation_m:
+      - 2.151
+      - -0.99
+      - 0.6215
+      rotation_xyzw:
+      - -0.2932324
+      - 0.64343979
+      - -0.64343979
+      - 0.2932324
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 1506.8982
+        - 1506.8982
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920
+  - logical_id: CAM_R1
+    rig_to_camera:
+      translation_m:
+      - -0.189
+      - -0.79
+      - 0.9415
+      rotation_xyzw:
+      - 0.27059805
+      - 0.65328148
+      - -0.65328148
+      - -0.27059805
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 1506.8982
+        - 1506.8982
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920
+  - logical_id: CAM_L1
+    rig_to_camera:
+      translation_m:
+      - -0.169
+      - 0.69
+      - 1.0215
+      rotation_xyzw:
+      - -0.65328148
+      - -0.27059805
+      - 0.27059805
+      - 0.65328148
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 1506.8982
+        - 1506.8982
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920
+  - logical_id: CAM_R2
+    rig_to_camera:
+      translation_m:
+      - 0.861
+      - -0.94
+      - 0.4615
+      rotation_xyzw:
+      - -0.0
+      - 0.70710678
+      - -0.70710678
+      - 0.0
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 1506.8982
+        - 1506.8982
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920
+  - logical_id: CAM_L2
+    rig_to_camera:
+      translation_m:
+      - 0.921
+      - 1.02
+      - 0.5215
+      rotation_xyzw:
+      - -0.70710678
+      - 0.0
+      - -0.0
+      - 0.70710678
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 1506.8982
+        - 1506.8982
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920

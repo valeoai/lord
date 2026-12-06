@@ -1,0 +1,12 @@
+# Table 1 zero-shot evaluation overlay: Argoverse 2 sensor, val.
+#   python -m lord.train configs/seg/<row>/finetune.yaml configs/seg/eval/av2.yaml
+# Scores ${output_dir}/checkpoints/last.ckpt of the row (the best nuScenes-val epoch).
+mode: validate
+eval_name: av2
+ckpt_path: ${output_dir}/checkpoints/last.ckpt
+trainer: {devices: 1}
+data:
+  batch_size: 4
+  val_dataset_config:
+    scene_filter:
+      datasets: [av2-sensor]

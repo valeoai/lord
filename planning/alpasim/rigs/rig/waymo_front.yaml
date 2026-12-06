@@ -1,0 +1,133 @@
+# @package _global_
+# waymo rig on AlpaSim's nuPlan track (planning/alpasim/make_alpasim_rigs.py)
+# front cameras only (optical axis within 80 deg of straight ahead), make_front_rigs.py
+runtime:
+  simulation_config:
+    cameras:
+    - logical_id: CAM_F0
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+    - logical_id: CAM_L0
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+    - logical_id: CAM_R0
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+  extra_cameras:
+  - logical_id: CAM_F0
+    rig_to_camera:
+      translation_m:
+      - 1.741553
+      - -0.025787
+      - 1.522621
+      rotation_xyzw:
+      - 0.50927859
+      - -0.50329517
+      - 0.49503978
+      - -0.49220413
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 2071.5446
+        - 2071.5446
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920
+  - logical_id: CAM_L0
+    rig_to_camera:
+      translation_m:
+      - 1.694597
+      - 0.092583
+      - 1.523063
+      rotation_xyzw:
+      - 0.6599154
+      - -0.27902701
+      - 0.26498002
+      - -0.64532255
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 2073.9082
+        - 2073.9082
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920
+  - logical_id: CAM_R0
+    rig_to_camera:
+      translation_m:
+      - 1.69201
+      - -0.098857
+      - 1.5246
+      rotation_xyzw:
+      - -0.28504711
+      - 0.65398614
+      - -0.65038781
+      - 0.26085623
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 2077.6735
+        - 2077.6735
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920

@@ -1,0 +1,75 @@
+# Table 2 / LoRD-L, stage 2.
+#   python -m lord.train configs/det/lord_l/finetune.yaml
+# Starts from configs/det/lord_l/pretrain.yaml (its checkpoints/last.ckpt).
+name: det_lord_l_finetune
+runs_dir: ${oc.env:LORD_RUNS,runs}
+output_dir: ${runs_dir}/${name}
+mode: train
+seed: 12345
+
+data:
+  _target_: lord.datasets.tokenizer_datamodule.TokenizerDataModule
+  dataset_class: {_target_: hydra.utils.get_class, path: lord.datasets.pccr_dataset.PCCRDetDataset}
+  collate_fn: {_target_: lord.datasets.pccr_dataset.CollatePCCRDet}
+  train_batch_sampler: {_target_: lord.datasets.pccr_dataset.RigBatchSampler, _partial_: true, balanced: true}
+  batch_size: 4
+  num_workers: 16
+  pin_memory: true
+  prefetch_factor: 4
+  persistent_workers: true
+  drop_last: true
+  train_dataset_config:
+    pccr_root: ${oc.env:PCCR_ROOT}
+    rigs: R1
+    im_size: [224, 448]
+    patch_size: 14
+    tiling_prefilter_k: 0.5
+    tile_focal: 549.4
+    tile_clamp_rigs: R1
+    bev_aug:
+      rot_lim: [-22.5, 22.5]
+      scale_lim: [0.95, 1.05]
+      flip_dx_ratio: 0.5
+      flip_dy_ratio: 0.5
+    num_camera: 4
+    tiles_per_camera: 4
+    rig_shift_m: 2.0
+    ovie_prob: 0.3
+    ovie_dz_range: [0.0, 0.0]
+    ovie_height_range: [0.5, 3.5]
+    ovie_size: 512
+    ovie_min_cam_height: 0.3
+    ovie_max_missing: 0.02
+  val_dataset_config:
+    pccr_root: ${oc.env:PCCR_ROOT}
+    rigs: R1
+    im_size: [224, 448]
+    patch_size: 14
+    bev_aug: null
+    tiling_prefilter_k: 0.5
+    tile_focal: 549.4
+    tile_clamp_rigs: R1
+    split: val
+
+model:
+  _target_: lord.models.detection.BEVDetection
+  checkpoint_path: ${runs_dir}/det_lord_l_pretrain/checkpoints/last.ckpt
+  optimizer: {_target_: torch.optim.AdamW, _partial_: true, lr: 0.002, weight_decay: 0.0003}
+  scheduler: {_target_: lord.utils.scheduler.LinWarmup_ReciprocalSqrt_LinCoolDown, _partial_: true, warmup_end: 1,
+    cooldown_start: 2, timescale: 0.45}
+  tokenizer_lr: 2.0e-05
+  image_model_lr: 2.0e-05
+  neck_channels: 128
+  bev_grid_shape: [128, 128]
+  bev_fov:
+  - [-51.2, 51.2]
+  - [-51.2, 51.2]
+  bbox_weight: 0.25
+  score_thr: 0.05
+  eval_map: true
+  log_on_step: false
+
+trainer: {min_epochs: 24, max_epochs: 24, accelerator: gpu, devices: 1, check_val_every_n_epoch: 4, precision: 16-mixed,
+  use_distributed_sampler: false, num_sanity_val_steps: 1}
+
+checkpoint: {filename: 'epoch_{epoch:03d}', monitor: val/mAP, save_last: true, save_top_k: 1, mode: max, auto_insert_metric_name: false}

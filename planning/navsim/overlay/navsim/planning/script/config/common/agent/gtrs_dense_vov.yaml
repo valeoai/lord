@@ -1,0 +1,27 @@
+# The official GTRS-Dense (NVlabs/GTRS agent/gtrs_dense_vov.yaml: V2-99, 2048x512 stitched l0/f0/r0 panorama,
+# 16384-trajectory vocabulary), inference only, for its navtest PDMS. See gtrs_dense/gtrs_official_agent.py.
+_target_: navsim.agents.gtrs_dense.gtrs_official_agent.GTRSOfficialAgent
+_convert_: 'all'
+checkpoint_path: null
+lr: 0.0
+
+config:
+  _target_: navsim.agents.gtrs_dense.hydra_config.HydraConfig
+  _convert_: 'all'
+  vocab_path: ${oc.env:GTRS_DATA_ROOT}/models/gtrs_vocab_16384.npy
+  vocab_size: 16384
+  normalize_vocab_pos: True
+  vocab_dropout: True   # training only
+  sigma: 0.5
+  lidar_seq_len: 4
+  camera_width: 2048
+  camera_height: 512
+  img_vert_anchors: 16
+  img_horz_anchors: 64
+  backbone_type: vov
+  vov_ckpt: ''          # no DD3D init: the checkpoint carries every weight
+  trajectory_sampling:
+    _target_: nuplan.planning.simulation.trajectory.trajectory_sampling.TrajectorySampling
+    _convert_: 'all'
+    time_horizon: 4
+    interval_length: 0.1

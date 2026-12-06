@@ -1,0 +1,540 @@
+diff --git a/src/py123d/common/io/camera/mp4_camera_io.py b/src/py123d/common/io/camera/mp4_camera_io.py
+index b9edfdf..c5bcfa3 100644
+--- a/src/py123d/common/io/camera/mp4_camera_io.py
++++ b/src/py123d/common/io/camera/mp4_camera_io.py
+@@ -5,6 +5,13 @@ from typing import Optional, Union
+ import cv2
+ import numpy as np
+ 
++# When a requested frame is at most this many frames ahead of the reader's current
++# position, decode forward with cv2.grab() instead of an absolute seek. A window of
++# nearby frames (a temporal model) then costs one seek + sequential grabs rather than
++# one keyframe seek per frame. Beyond this gap an absolute seek is cheaper than grabbing
++# through a whole GOP, so we fall back to it.
++_SEQUENTIAL_GRAB_MAX_GAP = 16
++
+ 
+ class MP4Writer:
+     """Simple implementation of an MP4 video writer, based on OpenCV."""
+@@ -70,6 +77,9 @@ class MP4Reader:
+         self.cap = None
+         self.read_all = read_all
+         self.frames = []
++        # Index of the next frame cap.read() will return; a freshly opened capture is at 0.
++        # Tracked so get_frame can grab() forward over small gaps instead of always seeking.
++        self._pos = 0
+ 
+         if not Path(video_path).exists():
+             raise FileNotFoundError(f"Video file not found: {video_path}")
+@@ -108,10 +118,19 @@ class MP4Reader:
+         if self.read_all:
+             return self.frames[frame_index]
+ 
+-        # Set the frame position
+-        self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
++        # Position the capture. For a small forward gap, decode-skip with grab() (cheap,
++        # no keyframe re-seek); otherwise do an absolute seek. grab() advances the position
++        # by one without decoding, so grabbing (frame_index - self._pos) times leaves the
++        # next read() on the requested frame.
++        if self._pos <= frame_index <= self._pos + _SEQUENTIAL_GRAB_MAX_GAP:
++            for _ in range(frame_index - self._pos):
++                self.cap.grab()
++        else:
++            self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
++
+         # Convert BGR to RGB for sane convention
+         ret, frame = self.cap.read()
++        self._pos = frame_index + 1  # read() advanced the capture by one
+         if ret:
+             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+ 
+diff --git a/src/py123d/parser/kitti360/kitti360_parser.py b/src/py123d/parser/kitti360/kitti360_parser.py
+index 0d2f2f5..dc9365b 100644
+--- a/src/py123d/parser/kitti360/kitti360_parser.py
++++ b/src/py123d/parser/kitti360/kitti360_parser.py
+@@ -634,6 +634,12 @@ def _extract_kitti360_box_detections_all(
+         }
+         logging.info(f"Loaded detection preprocess data from {detection_preprocess_path}")
+ 
++    # NOTE: reset the counters only now: process_detection() above parses the same XML and advances
++    # static_global_id, and the label-only static objects (no semanticId, e.g. drive_0004's
++    # train_full) must get the same IDs here as in the cache or their records are never matched.
++    KITTI360Bbox3D.dynamic_global_id = 2000000
++    KITTI360Bbox3D.static_global_id = 1000000
++
+     dynamic_objs: Dict[int, List[KITTI360Bbox3D]] = defaultdict(list)
+ 
+     for child in root:
+diff --git a/src/py123d/parser/kitti360/utils/preprocess_detection.py b/src/py123d/parser/kitti360/utils/preprocess_detection.py
+index fce06c9..e7650ac 100644
+--- a/src/py123d/parser/kitti360/utils/preprocess_detection.py
++++ b/src/py123d/parser/kitti360/utils/preprocess_detection.py
+@@ -14,6 +14,7 @@ import concurrent.futures
+ import logging
+ import os
+ import pickle
++import threading
+ import xml.etree.ElementTree as ET
+ from pathlib import Path
+ from typing import Any, Dict, List, Optional, Tuple
+@@ -57,6 +58,11 @@ def _collect_static_objects(kitti360_dataset_root: Path, log_name: str) -> List[
+     tree = ET.parse(xml_path)
+     root = tree.getroot()
+ 
++    # Same counter start as _extract_kitti360_box_detections_all, so label-only static objects get
++    # the IDs the parser will look up in the cache.
++    KITTI360Bbox3D.dynamic_global_id = 2000000
++    KITTI360Bbox3D.static_global_id = 1000000
++
+     static_objs: List[KITTI360Bbox3D] = []
+ 
+     for child in root:
+@@ -166,17 +172,23 @@ def process_detection(
+             if not any(record["timestamp"] == valid_time_idx for record in obj.valid_frames["records"]):
+                 continue
+             visible, points_in_box = obj.box_visible_in_point_cloud(lidar_in_world)
+-            if not visible:
+-                obj.valid_frames["records"] = [
+-                    record for record in obj.valid_frames["records"] if record["timestamp"] != valid_time_idx
+-                ]
+-            else:
+-                for record in obj.valid_frames["records"]:
+-                    if record["timestamp"] == valid_time_idx:
+-                        record["points_in_box"] = points_in_box
+-                        break
+-
+-    max_workers = os.cpu_count() * 2  # type: ignore
++            # NOTE: frames run in parallel and share the objects; the read-filter-write below
++            # loses updates without the lock.
++            with records_lock:
++                if not visible:
++                    obj.valid_frames["records"] = [
++                        record for record in obj.valid_frames["records"] if record["timestamp"] != valid_time_idx
++                    ]
++                else:
++                    for record in obj.valid_frames["records"]:
++                        if record["timestamp"] == valid_time_idx:
++                            record["points_in_box"] = points_in_box
++                            break
++
++    records_lock = threading.Lock()
++    # NOTE: capped because every thread calls BLAS on a full sweep; with cpu_count() * 2 threads
++    # (128 on a 64-core node) OpenBLAS builds with a small MAX_THREADS corrupt the heap.
++    max_workers = min(16, os.cpu_count() or 1)
+     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+         list(executor.map(process_one_frame, range(len(valid_timestamp))))
+ 
+diff --git a/src/py123d/parser/ncore/ncore_parser.py b/src/py123d/parser/ncore/ncore_parser.py
+index 7404e99..727dd34 100644
+--- a/src/py123d/parser/ncore/ncore_parser.py
++++ b/src/py123d/parser/ncore/ncore_parser.py
+@@ -1,12 +1,14 @@
+ from __future__ import annotations
+ 
+ import contextlib
++import json
+ import logging
+ import tempfile
+ from pathlib import Path
+ from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple, Union, cast
+ 
+ import numpy as np
++from scipy.spatial.transform import Rotation, Slerp
+ 
+ from py123d.datatypes import (
+     BoxDetectionAttributes,
+@@ -70,6 +72,10 @@ logger = logging.getLogger(__name__)
+ 
+ DATASET_NAME = "ncore"
+ 
++# Without the lidar store, frames are synced on a fixed grid at the lidar's nominal rate (10 Hz),
++# and each cuboid track contributes its observation nearest to the grid tick, within half a period.
++_NO_LIDAR_SYNC_PERIOD_US: int = 100_000
++
+ 
+ def _import_ncore_v4():
+     """Lazy import of the ncore.data.v4 reader API."""
+@@ -142,9 +148,10 @@ class NCoreParser(BaseDatasetParser):
+     def _collect_clips_local(self) -> List[Tuple[str, Optional[Path], str]]:
+         """Discover clip manifests under ``{data_root}/clips/*/pai_*.json``.
+ 
+-        A clip is considered valid only when its sequence manifest, default component
+-        store, and lidar component store are all present on disk — partial downloads
+-        are skipped silently.
++        A clip is considered valid only when its sequence manifest and default component
++        store are present on disk — partial downloads are skipped silently. The lidar store
++        is optional (e.g. ``modality=cameras`` downloads); without it the log is written
++        without lidar, synced on a fixed-rate grid instead of lidar sweeps.
+         """
+         assert self._data_root is not None  # narrows type for mypy
+         clips_dir = self._data_root / "clips"
+@@ -158,8 +165,7 @@ class NCoreParser(BaseDatasetParser):
+             clip_id = clip_dir.name
+             manifest = clip_dir / f"pai_{clip_id}.json"
+             default_store = clip_dir / f"pai_{clip_id}.ncore4.zarr.itar"
+-            lidar_store = clip_dir / f"pai_{clip_id}.ncore4-{NCORE_LIDAR_SENSOR_ID}.zarr.itar"
+-            if not (manifest.exists() and default_store.exists() and lidar_store.exists()):
++            if not (manifest.exists() and default_store.exists()):
+                 continue
+             entries.append((clip_id, manifest, split))
+             if self._max_clips is not None and len(entries) >= self._max_clips:
+@@ -261,8 +267,6 @@ class NCoreLogParser(BaseLogParser):
+                 ego_metadata = ctx.ego_state_metadata
+                 det_metadata = NCORE_BOX_DETECTIONS_SE3_METADATA
+ 
+-                lidar_start_ts = ctx.lidar_frame_start_ts
+-                lidar_end_ts = ctx.lidar_frame_end_ts
+                 rig_poses_ts = ctx.rig_poses_ts
+                 rig_poses_se3 = ctx.rig_poses_se3
+                 cuboids = ctx.cuboids
+@@ -271,16 +275,16 @@ class NCoreLogParser(BaseLogParser):
+                 lidar_relative_path = self._lidar_relative_path()
+                 lidar_metadata = ctx.lidar_merged_metadata
+ 
+-                for start_ts, end_ts in zip(lidar_start_ts, lidar_end_ts):
+-                    start_us = int(start_ts)
+-                    end_us = int(end_ts)
+-                    # Sync anchor = sweep start (matches ParsedLidar.timestamp, which returns start_timestamp).
+-                    timestamp = Timestamp.from_us(start_us)
++                for anchor_us, start_us, end_us in _sync_windows(ctx):
++                    # Sync anchor = sweep start (matches ParsedLidar.timestamp, which returns start_timestamp),
++                    # or the grid tick when there is no lidar.
++                    timestamp = Timestamp.from_us(anchor_us)
+ 
+-                    ego_state = _ego_state_from_rig_trajectory(rig_poses_se3, rig_poses_ts, start_us, ego_metadata)
++                    ego_state = _ego_state_from_rig_trajectory(rig_poses_se3, rig_poses_ts, anchor_us, ego_metadata)
+                     box_detections = _build_box_detections_in_window(
+                         cuboids,
+                         cuboid_obs_ts,
++                        anchor_us,
+                         start_us,
+                         end_us,
+                         ctx.reference_to_rig,
+@@ -289,17 +293,21 @@ class NCoreLogParser(BaseLogParser):
+                         det_metadata,
+                     )
+ 
+-                    parsed_lidar = ParsedLidar(
+-                        metadata=lidar_metadata,
+-                        start_timestamp=timestamp,
+-                        end_timestamp=Timestamp.from_us(end_us),
+-                        dataset_root=data_root,
+-                        relative_path=lidar_relative_path,
+-                        iteration=end_us,  # NCore keys frames by end-of-frame timestamp.
+-                    )
++                    modalities: List[BaseModality] = [ego_state, box_detections]
++                    if lidar_metadata is not None:
++                        modalities.append(
++                            ParsedLidar(
++                                metadata=lidar_metadata,
++                                start_timestamp=timestamp,
++                                end_timestamp=Timestamp.from_us(end_us),
++                                dataset_root=data_root,
++                                relative_path=lidar_relative_path,
++                                iteration=end_us,  # NCore keys frames by end-of-frame timestamp.
++                            )
++                        )
+ 
+                     parsed_cameras = _extract_cameras_at_ts(
+-                        start_us,
++                        anchor_us,
+                         ctx,
+                         rig_poses_se3,
+                         rig_poses_ts,
+@@ -307,7 +315,7 @@ class NCoreLogParser(BaseLogParser):
+ 
+                     yield ModalitiesSync(
+                         timestamp=timestamp,
+-                        modalities=[ego_state, box_detections, parsed_lidar, *parsed_cameras],
++                        modalities=[*modalities, *parsed_cameras],
+                     )
+             finally:
+                 ctx.close()
+@@ -333,26 +341,28 @@ class NCoreLogParser(BaseLogParser):
+                     yield _ego_state_at_index(rig_poses_se3, int(ts), idx, ego_metadata)
+ 
+                 # 2. Lidar spins at native rate (~10 Hz)
+-                for start_ts, end_ts in zip(ctx.lidar_frame_start_ts, ctx.lidar_frame_end_ts):
+-                    start_us = int(start_ts)
+-                    end_us = int(end_ts)
+-                    yield ParsedLidar(
+-                        metadata=lidar_metadata,
+-                        start_timestamp=Timestamp.from_us(start_us),
+-                        end_timestamp=Timestamp.from_us(end_us),
+-                        dataset_root=data_root,
+-                        relative_path=lidar_relative_path,
+-                        iteration=end_us,  # NCore keys frames by end-of-frame timestamp.
+-                    )
++                if lidar_metadata is not None:
++                    for start_ts, end_ts in zip(ctx.lidar_frame_start_ts, ctx.lidar_frame_end_ts):
++                        start_us = int(start_ts)
++                        end_us = int(end_ts)
++                        yield ParsedLidar(
++                            metadata=lidar_metadata,
++                            start_timestamp=Timestamp.from_us(start_us),
++                            end_timestamp=Timestamp.from_us(end_us),
++                            dataset_root=data_root,
++                            relative_path=lidar_relative_path,
++                            iteration=end_us,  # NCore keys frames by end-of-frame timestamp.
++                        )
+ 
+                 # 3. Box detections grouped into lidar-rate windows (same as sync path).
+                 cuboid_obs_ts = np.asarray([obs.timestamp_us for obs in ctx.cuboids], dtype=np.int64)
+-                for start_ts, end_ts in zip(ctx.lidar_frame_start_ts, ctx.lidar_frame_end_ts):
++                for anchor_us, start_us, end_us in _sync_windows(ctx):
+                     yield _build_box_detections_in_window(
+                         ctx.cuboids,
+                         cuboid_obs_ts,
+-                        int(start_ts),
+-                        int(end_ts),
++                        anchor_us,
++                        start_us,
++                        end_us,
+                         ctx.reference_to_rig,
+                         rig_poses_se3,
+                         rig_poses_ts,
+@@ -407,9 +417,9 @@ class _ClipContext:
+         rig_poses_ts: np.ndarray,
+         reference_to_rig: Dict[str, PoseSE3],
+         ego_state_metadata: EgoStateSE3Metadata,
+-        lidar_merged_metadata: LidarMergedMetadata,
+-        lidar_frame_start_ts: np.ndarray,
+-        lidar_frame_end_ts: np.ndarray,
++        lidar_merged_metadata: Optional[LidarMergedMetadata],
++        lidar_frame_start_ts: Optional[np.ndarray],
++        lidar_frame_end_ts: Optional[np.ndarray],
+         camera_readers: Dict[str, object],
+         camera_metadatas: Dict[CameraID, FThetaCameraMetadata],
+         cuboids: List["CuboidTrackObservation"],
+@@ -450,7 +460,14 @@ def _open_clip_context(sequence_manifest_path: Path) -> _ClipContext:
+         CameraSensorComponent,
+     ) = _import_ncore_v4()
+ 
+-    seq_reader = SequenceComponentGroupsReader([sequence_manifest_path])
++    # The manifest lists every component store and the reader opens all of them, so a clip
++    # downloaded without its lidar store is opened from the stores that are on disk instead.
++    manifest = json.loads(sequence_manifest_path.read_text())
++    store_paths = [sequence_manifest_path.parent / s["path"] for s in manifest["component_stores"]]
++    present = [p for p in store_paths if p.exists()]
++    seq_reader = SequenceComponentGroupsReader(
++        [sequence_manifest_path] if len(present) == len(store_paths) else present
++    )
+ 
+     # Poses: one rig→world trajectory + static sensor-to-rig poses.
+     poses_readers = seq_reader.open_component_readers(PosesComponent.Reader)
+@@ -470,25 +487,31 @@ def _open_clip_context(sequence_manifest_path: Path) -> _ClipContext:
+     assert intr_readers, f"No intrinsics component in {sequence_manifest_path}"
+     intr_reader = next(iter(intr_readers.values()))
+ 
+-    # Lidar
++    # Lidar (optional: absent when the clip was downloaded without its lidar store)
+     lidar_readers = seq_reader.open_component_readers(LidarSensorComponent.Reader)
+-    assert lidar_readers, f"No lidar component in {sequence_manifest_path}"
+-    lidar_reader = next(iter(lidar_readers.values()))
+-    # frames_timestamps_us is Nx2: column 0 = sweep start, column 1 = sweep end.
+-    # Reference: NVIDIA/ncore tools/data_converter/pai/converter.py packs
+-    # `np.array([spin_start_timestamp, spin_end_timestamp])`.
+-    lidar_frame_start_ts = np.asarray(lidar_reader.frames_timestamps_us[:, 0], dtype=np.int64)
+-    lidar_frame_end_ts = np.asarray(lidar_reader.frames_timestamps_us[:, 1], dtype=np.int64)
+-    lidar_to_rig = static_pose_table.get(NCORE_LIDAR_SENSOR_ID, PoseSE3.identity())
+-    lidar_merged_metadata = LidarMergedMetadata(
+-        {
+-            LidarID.LIDAR_TOP: LidarMetadata(
+-                lidar_name=NCORE_LIDAR_SENSOR_ID,
+-                lidar_id=LidarID.LIDAR_TOP,
+-                lidar_to_imu_se3=lidar_to_rig,
+-            ),
+-        }
+-    )
++    lidar_merged_metadata: Optional[LidarMergedMetadata] = None
++    lidar_frame_start_ts: Optional[np.ndarray] = None
++    lidar_frame_end_ts: Optional[np.ndarray] = None
++    if lidar_readers:
++        lidar_reader = next(iter(lidar_readers.values()))
++        # frames_timestamps_us is Nx2: column 0 = sweep start, column 1 = sweep end.
++        # Reference: NVIDIA/ncore tools/data_converter/pai/converter.py packs
++        # `np.array([spin_start_timestamp, spin_end_timestamp])`.
++        lidar_frame_start_ts = np.asarray(lidar_reader.frames_timestamps_us[:, 0], dtype=np.int64)
++        lidar_frame_end_ts = np.asarray(lidar_reader.frames_timestamps_us[:, 1], dtype=np.int64)
++        lidar_to_rig = static_pose_table.get(NCORE_LIDAR_SENSOR_ID, PoseSE3.identity())
++        lidar_merged_metadata = LidarMergedMetadata(
++            {
++                LidarID.LIDAR_TOP: LidarMetadata(
++                    lidar_name=NCORE_LIDAR_SENSOR_ID,
++                    lidar_id=LidarID.LIDAR_TOP,
++                    lidar_to_imu_se3=lidar_to_rig,
++                ),
++            }
++        )
++    else:
++        logger.info("No lidar component in %s; syncing on a fixed %d us grid.", sequence_manifest_path,
++                    _NO_LIDAR_SYNC_PERIOD_US)
+ 
+     # Cameras: only keep those present in both the NCore store and the py123d camera ID mapping.
+     cam_readers_raw = seq_reader.open_component_readers(CameraSensorComponent.Reader)
+@@ -579,6 +602,25 @@ def _nearest_rig_pose(rig_poses_se3: np.ndarray, rig_poses_ts: np.ndarray, ts_us
+     return PoseSE3.from_transformation_matrix(rig_poses_se3[idx])
+ 
+ 
++def _interpolated_rig_pose(rig_poses_se3: np.ndarray, rig_poses_ts: np.ndarray, ts_us: int) -> PoseSE3:
++    """Rig→world at ``ts_us``: linear in translation, slerp in rotation, clamped to the trajectory.
++
++    Matches the NCore devkit, whose ``PoseGraphInterpolator.evaluate_poses`` interpolates
++    time-dependent edges. Rig poses are only sampled at ~10 Hz (lidar sweep ends), so snapping to
++    the nearest sample misplaces anything timed in between by up to 50 ms of ego motion.
++    """
++    i = int(np.searchsorted(rig_poses_ts, ts_us))
++    if i <= 0 or i >= len(rig_poses_ts):
++        return PoseSE3.from_transformation_matrix(rig_poses_se3[min(max(i, 0), len(rig_poses_ts) - 1)])
++    t0, t1 = rig_poses_ts[i - 1], rig_poses_ts[i]
++    a = (ts_us - t0) / (t1 - t0)
++    rotations = Rotation.from_matrix(np.stack([rig_poses_se3[i - 1, :3, :3], rig_poses_se3[i, :3, :3]]))
++    pose = np.eye(4)
++    pose[:3, :3] = Slerp([0.0, 1.0], rotations)(a).as_matrix()
++    pose[:3, 3] = (1 - a) * rig_poses_se3[i - 1, :3, 3] + a * rig_poses_se3[i, :3, 3]
++    return PoseSE3.from_transformation_matrix(pose)
++
++
+ def _ego_state_from_rig_trajectory(
+     rig_poses_se3: np.ndarray,
+     rig_poses_ts: np.ndarray,
+@@ -610,35 +652,60 @@ def _ego_state_at_index(
+     )
+ 
+ 
++def _sync_windows(ctx: _ClipContext) -> List[Tuple[int, int, int]]:
++    """``(anchor_us, start_us, end_us)`` per synced frame, both window ends inclusive.
++
++    With lidar: one window per sweep, anchored on the sweep start. Without: a fixed grid at the
++    lidar's nominal rate over the rig trajectory, each window centred on its tick.
++    """
++    if ctx.lidar_frame_start_ts is not None:
++        return [(int(s), int(s), int(e)) for s, e in zip(ctx.lidar_frame_start_ts, ctx.lidar_frame_end_ts)]
++    half = _NO_LIDAR_SYNC_PERIOD_US // 2
++    ticks = np.arange(int(ctx.rig_poses_ts[0]), int(ctx.rig_poses_ts[-1]) + 1, _NO_LIDAR_SYNC_PERIOD_US)
++    return [(int(t), int(t) - half, int(t) + half - 1) for t in ticks]
++
++
+ def _build_box_detections_in_window(
+     cuboids: List["CuboidTrackObservation"],
+     cuboid_obs_ts: np.ndarray,
+-    sweep_start_us: int,
+-    sweep_end_us: int,
++    anchor_us: int,
++    window_start_us: int,
++    window_end_us: int,
+     reference_to_rig: Dict[str, PoseSE3],
+     rig_poses_se3: np.ndarray,
+     rig_poses_ts: np.ndarray,
+     metadata: BoxDetectionsSE3Metadata,
+ ) -> BoxDetectionsSE3:
+-    # Box timestamp anchors on sweep start to match ParsedLidar.timestamp.
+-    timestamp = Timestamp.from_us(sweep_start_us)
++    # Box timestamp anchors on the sync anchor (sweep start, matching ParsedLidar.timestamp).
++    timestamp = Timestamp.from_us(anchor_us)
+     if len(cuboids) == 0:
+         return BoxDetectionsSE3(box_detections=[], timestamp=timestamp, metadata=metadata)
+ 
+     # Inclusive on both ends to match the upstream NCore visualizer's `[start, end + 1)` convention.
+-    mask = (cuboid_obs_ts >= sweep_start_us) & (cuboid_obs_ts <= sweep_end_us)
++    mask = (cuboid_obs_ts >= window_start_us) & (cuboid_obs_ts <= window_end_us)
+     selected_idx = np.flatnonzero(mask)
+     if selected_idx.size == 0:
+         return BoxDetectionsSE3(box_detections=[], timestamp=timestamp, metadata=metadata)
+ 
++    # One observation per track: a lidar sweep holds at most one, but a grid window that is not
++    # aligned with the sweeps can catch two (tracks are observed every ~100 +- 4 ms).
++    nearest: Dict[str, int] = {}
++    for det_idx in selected_idx:
++        track = cuboids[int(det_idx)].track_id
++        if track not in nearest or abs(cuboid_obs_ts[det_idx] - anchor_us) < abs(cuboid_obs_ts[nearest[track]] - anchor_us):
++            nearest[track] = int(det_idx)
++
+     box_detections: List[BoxDetectionSE3] = []
+     zero_velocity = Vector3D.from_array(np.zeros(len(Vector3DIndex), dtype=np.float64))
+-    for det_idx in selected_idx:
++    for det_idx in sorted(nearest.values()):
+         obs = cuboids[int(det_idx)]
+         ref_to_rig = reference_to_rig.get(obs.reference_frame_id, PoseSE3.identity())
+         bbox_in_rig = cuboid_bbox_to_rig_se3_array(obs, ref_to_rig)
+ 
+-        rig_to_world_at_obs = _nearest_rig_pose(rig_poses_se3, rig_poses_ts, sweep_end_us)
++        # The box is expressed in its reference frame *at the reference frame's timestamp* (the
++        # observation's own time for rig-referenced labels), not at the sweep end; same as the
++        # devkit's CuboidTrackObservation.transform.
++        rig_to_world_at_obs = _interpolated_rig_pose(rig_poses_se3, rig_poses_ts, obs.reference_frame_timestamp_us)
+         bbox_in_rig[BoundingBoxSE3Index.SE3] = rel_to_abs_se3_array(
+             origin=rig_to_world_at_obs,
+             pose_se3_array=bbox_in_rig[BoundingBoxSE3Index.SE3].reshape(1, -1),
+@@ -683,7 +750,7 @@ def _build_parsed_camera(
+     rig_poses_ts: np.ndarray,
+ ) -> ParsedCamera:
+     image_data = cam_reader.get_frame_data(cam_ts_us)
+-    rig_to_world = _nearest_rig_pose(rig_poses_se3, rig_poses_ts, cam_ts_us)
++    rig_to_world = _interpolated_rig_pose(rig_poses_se3, rig_poses_ts, cam_ts_us)
+     camera_to_global = rel_to_abs_se3(origin=rig_to_world, pose_se3=cam_metadata.camera_to_imu_se3)
+     return ParsedCamera(
+         metadata=cam_metadata,
+diff --git a/src/py123d/parser/nuplan/nuplan_parser.py b/src/py123d/parser/nuplan/nuplan_parser.py
+index eec4ed4..cc30372 100644
+--- a/src/py123d/parser/nuplan/nuplan_parser.py
++++ b/src/py123d/parser/nuplan/nuplan_parser.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ import pickle
+ import tempfile
+ from pathlib import Path
+@@ -307,7 +308,11 @@ class NuplanLogParser(BaseLogParser):
+ 
+         try:
+             step_interval: int = int(TARGET_DT / NUPLAN_DEFAULT_DT)
+-            offset = _get_ideal_lidar_pc_offset(self._source_log_path, nuplan_log_db)
++            offset = _get_sensor_blob_lidar_pc_offset(
++                nuplan_log_db, self._nuplan_sensor_root, self._source_log_path.stem, step_interval
++            )
++            if offset is None:
++                offset = _get_ideal_lidar_pc_offset(self._source_log_path, nuplan_log_db)
+             num_steps = len(nuplan_log_db.lidar_pc)
+ 
+             for lidar_pc_index in range(offset, num_steps, step_interval):
+@@ -777,6 +782,37 @@ def _extract_nuplan_scenario_data(lidar_pc: LidarPc) -> CustomModality:
+     )
+ 
+ 
++def _get_sensor_blob_lidar_pc_offset(
++    nuplan_log_db: NuPlanDB,
++    nuplan_sensor_root: Path,
++    log_name: str,
++    step_interval: int,
++) -> Optional[int]:
++    """Helper function to get the step offset from the Lidar files that are actually present.
++
++    NOTE: Subsampled sensor releases (e.g. OpenScene, 2Hz) only ship the sweeps they paired with their cameras, all on
++    one alternating sweep. The camera-timing heuristic of :func:`_get_ideal_lidar_pc_offset` samples a single sweep and
++    picks the other one on ~7% of OpenScene trainval logs, which then convert without any Lidar.
++
++    :param nuplan_log_db: The nuPlan database object.
++    :param nuplan_sensor_root: Root directory of the nuPlan sensor data.
++    :param log_name: Name of the log.
++    :param step_interval: Number of lidar_pc steps between two iterated frames.
++    :return: The offset holding the most Lidar files, or ``None`` if no files or no single offset holds the most.
++    """
++    log_lidar_folder = nuplan_sensor_root / log_name / "MergedPointCloud"
++    if not log_lidar_folder.is_dir():
++        return None
++    present = set(os.listdir(log_lidar_folder))
++    counts = np.zeros((step_interval,), dtype=np.int64)
++    for index, lidar_pc in enumerate(nuplan_log_db.lidar_pc):
++        if Path(lidar_pc.filename).name in present:
++            counts[index % step_interval] += 1
++    if counts.max() == 0 or (counts == counts.max()).sum() > 1:
++        return None
++    return int(np.argmax(counts))
++
++
+ def _get_ideal_lidar_pc_offset(source_log_path: Path, nuplan_log_db: NuPlanDB) -> int:
+     """Helper function to get the ideal initial step offset of a log.
+ 

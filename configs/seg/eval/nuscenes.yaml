@@ -1,0 +1,12 @@
+# Table 1 zero-shot evaluation overlay: nuScenes val (in distribution). Same pass as the finetune's own validation.
+#   python -m lord.train configs/seg/<row>/finetune.yaml configs/seg/eval/nuscenes.yaml
+# Scores ${output_dir}/checkpoints/last.ckpt of the row (the best nuScenes-val epoch).
+mode: validate
+eval_name: nuscenes
+ckpt_path: ${output_dir}/checkpoints/last.ckpt
+trainer: {devices: 1}
+data:
+  batch_size: 4
+  val_dataset_config:
+    scene_filter:
+      datasets: [nuscenes]

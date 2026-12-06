@@ -1,0 +1,7 @@
+# Extra evaluation overlay of the two ablations without virtual cameras, after the dataset overlay:
+#   python -m lord.train configs/seg/ablations/no_virtual_cameras/finetune.yaml configs/seg/eval/ncore.yaml configs/seg/eval/untiled.yaml
+# Whole images need what the virtual cameras do implicitly: f-theta and distorted cameras are
+# rectified to a pinhole. This is the preprocessing of the Table 1 baselines.
+data:
+  val_dataset_config:
+    untiled_rectify: true

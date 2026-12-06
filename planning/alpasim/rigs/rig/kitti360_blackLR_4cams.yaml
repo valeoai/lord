@@ -1,0 +1,51 @@
+# @package _global_
+# kitti360 rig on AlpaSim's nuPlan track (planning/alpasim/make_alpasim_rigs.py)
+# For the baselines, with no camera in the L0 and R0 slots: KITTI-360's side cameras look at +90 and -93 deg, not where the +-55 deg
+# cameras of those slots do on nuPlan, so the drivers give black side views, as for any camera a
+# rig lacks and as pccr_R2_blackF0_4cams.yaml. From kitti360_4cams.yaml, CAM_L0 and CAM_R0 removed, the rest untouched.
+runtime:
+  simulation_config:
+    cameras:
+    - logical_id: CAM_F0
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+  extra_cameras:
+  - logical_id: CAM_F0
+    rig_to_camera:
+      translation_m:
+      - 1.741553
+      - -0.025787
+      - 1.522621
+      rotation_xyzw:
+      - 0.50927859
+      - -0.50329517
+      - 0.49503978
+      - -0.49220413
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 753.4831
+        - 753.4831
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920

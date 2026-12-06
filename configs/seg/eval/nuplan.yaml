@@ -1,0 +1,14 @@
+# Table 1 zero-shot evaluation overlay: nuPlan mini, val + test.
+#   python -m lord.train configs/seg/<row>/finetune.yaml configs/seg/eval/nuplan.yaml
+# Scores ${output_dir}/checkpoints/last.ckpt of the row (the best nuScenes-val epoch).
+mode: validate
+eval_name: nuplan
+ckpt_path: ${output_dir}/checkpoints/last.ckpt
+trainer: {devices: 1}
+data:
+  batch_size: 4
+  val_dataset_config:
+    scene_filter:
+      datasets: [nuplan]
+      split_names: [nuplan-mini_val, nuplan-mini_test]
+    tiling_source_distortion: true   # this dataset's cameras are stored distorted

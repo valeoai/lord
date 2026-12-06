@@ -1,0 +1,47 @@
+# Run identity for planning runs, mirroring configs/run/default.yaml in the main repo.
+#
+# Everything that distinguishes one planning run from another is declared here, and the
+# wandb project / group / job_type / name / tags are derived from it (see
+# navsim/planning/script/wandb_utils.py). The block is logged into the wandb config, so a
+# table pivots on `run.*` instead of parsing run names -- the same contract the tokenizer
+# stages use, which is what lets planning runs sit in the same project as the rest.
+#
+#   python .../run_training_full.py run.study=drivor_backbone_ft run.variant=lora_r32
+
+# --- data THIS run consumes -------------------------------------------------
+dataset: navsim          # the planning benchmark; navtrain/navtest live in `split`
+subset: null
+split: ${train_test_split.data_split}
+pipeline: navsim
+
+# --- provenance of the weights this run LOADS -------------------------------
+# Filled in at runtime from the tokenizer checkpoint's .hydra sidecar (two dirs up from
+# the ckpt), never typed by hand -- the same rule as the main repo. Stays null for
+# img_encoder / scratch, which load no tokenizer.
+pretrain_dataset: null
+pretrain_variant: null
+pretrain_study: null
+
+# --- what is being done -----------------------------------------------------
+stage: finetune
+task: driving
+model: tokenizer_history  # tokenizer_history | img_encoder (drivoR's own LoRA-DINOv2)
+
+# --- the adaptation being swept ---------------------------------------------
+# Declared here rather than left implicit in the agent config: these ARE the axes of the
+# backbone-adaptation study, so they have to be filterable columns.
+tokenizer_mode: ${agent.config.tokenizer_mode}   # frozen | lora | finetune | scratch
+backbone_lr_mult: ${agent.lr_args.backbone_lr_mult}
+base_lr: ${agent.lr_args.base_lr}
+lora_rank: null
+
+# --- which campaign ---------------------------------------------------------
+study: sandbox
+variant: baseline
+role: null
+sweep_axis: null
+
+# --- housekeeping -----------------------------------------------------------
+debug: false
+project: lord
+notes: null

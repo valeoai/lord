@@ -1,0 +1,51 @@
+# GTRS + ours: GTRS-Dense (NVlabs/GTRS agent/gtrs_dense_vov.yaml, unchanged scorer and hyper-parameters)
+# with the LoRD tokenizer as its perception, on GTRS-Dense's 3 front cameras. See
+# navsim/agents/gtrs_dense/tok_gtrs_agent.py. GTRS_DATA_ROOT holds models/gtrs_vocab_16384.npy
+# (= GTRS traj_final/16384.npy) and the score store (convert_gtrs_scores.py of navtrain_16384.pkl).
+_target_: navsim.agents.gtrs_dense.tok_gtrs_agent.TokGTRSAgent
+_convert_: 'all'
+pdm_gt_path: ${oc.env:GTRS_DATA_ROOT}/score_store/navtrain_16384   # training only
+checkpoint_path: null
+lr: 0.0002          # GTRS-Dense recipe (docs/gtrs_training.md), Adam, constant
+cameras: [cam_f0, cam_l0, cam_r0]   # GTRS-Dense's front stitch is l0 | f0 | r0 (hydra_features._get_camera_feature)
+num_gpus: 24
+progress_bar: false
+
+config:
+  _target_: navsim.agents.gtrs_dense.hydra_config.HydraConfig
+  _convert_: 'all'
+  vocab_path: ${oc.env:GTRS_DATA_ROOT}/models/gtrs_vocab_16384.npy
+  ckpt_path: gtrs_dense_tok
+  vocab_size: 16384
+  lidar_seq_len: 4
+  sigma: 0.5
+  trajectory_imi_weight: 1.0
+  progress_weight: 2.0
+  vocab_dropout: True
+  normalize_vocab_pos: True
+  lr_mult_backbone: 1.0
+  trajectory_sampling:
+    _target_: nuplan.planning.simulation.trajectory.trajectory_sampling.TrajectorySampling
+    _convert_: 'all'
+    time_horizon: 4
+    interval_length: 0.1
+
+# Perception: drivoR's tokenizer keys (agent/drivoR.yaml), as in the DrivoR + ours rows
+# (planning/navsim/rows/drivor_lord_s.sh): LoRA r16 on the ViT and on the tokenizer cross-attention, the rest
+# frozen; tiles of 16x32 patches at f 900 through each lens; training: 20 tiles at random poses over the
+# cameras, evaluation: the fixed grid. No GridMask (GTRS does not use it).
+tok_config:
+  tokenizer_mode: lora
+  tokenizer_checkpoint: ???
+  tokenizer_lora_rank: 16
+  tokenizer_lora_attention: true
+  tokenizer_grid_mask: false
+  tokenizer_grad_checkpointing: false # see agent/drivoR.yaml
+  tiling: true
+  image_size: [448, 224]
+  tiling_focal: 900
+  tile_patches: [16, 32]
+  tiling_source_distortion: true
+  train_cameras: 3
+  train_tiles: 20
+  train_focal_jitter: 0.0

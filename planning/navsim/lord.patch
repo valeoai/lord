@@ -1,0 +1,1759 @@
+--- a/navsim/__init__.py
++++ b/navsim/__init__.py
+@@ -0,0 +1,33 @@
++# numpy 1.x <-> numpy 2.x pickle compatibility.
++#
++# The PDM metric caches (train_metric_cache / test_metric_cache) were written with numpy 2, whose
++# arrays pickle as ``numpy._core.numeric._frombuffer``. This environment pins numpy < 2
++# (pyproject.toml: nuscenes-devkit and the vendored nuplan code still use the removed
++# np.float / np.bool aliases), and numpy 1.26 ships forward-compat stubs for only a few
++# ``numpy._core`` submodules -- multiarray, umath, _dtype -- not ``numeric``. Alias every
++# missing ``numpy._core.X`` to ``numpy.core.X`` so those pickles load. Importing navsim is
++# enough to install it, which covers the ray workers that do the unpickling (they import
++# navsim.agents.drivoR.score_module) as well as the driver. No-op on numpy >= 2.
++import importlib
++import importlib.abc
++import importlib.util
++import sys
++
++import numpy as _np
++
++
++class _NumpyCoreAlias(importlib.abc.MetaPathFinder, importlib.abc.Loader):
++    def find_spec(self, fullname, path=None, target=None):
++        if not fullname.startswith("numpy._core.") or int(_np.__version__.split(".")[0]) >= 2:
++            return None
++        return importlib.util.spec_from_loader(fullname, self)
++
++    def create_module(self, spec):
++        return importlib.import_module(spec.name.replace("numpy._core.", "numpy.core.", 1))
++
++    def exec_module(self, module):
++        pass
++
++
++if int(_np.__version__.split(".")[0]) < 2 and not any(isinstance(f, _NumpyCoreAlias) for f in sys.meta_path):
++    sys.meta_path.append(_NumpyCoreAlias())
+--- a/navsim/agents/drivoR/drivor_agent.py
++++ b/navsim/agents/drivoR/drivor_agent.py
+@@ -1,4 +1,5 @@
+ from typing import Any, List, Dict, Union
++import time
+ 
+ import numpy as np
+ import torch
+@@ -18,6 +19,9 @@
+ import sys
+ from omegaconf import OmegaConf
+ import math
++from navsim.agents.drivoR.utils import pylogger
++
++log = pylogger.get_pylogger(__name__)
+ 
+ class LitProgressBar(ProgressBar):
+ 
+@@ -31,7 +35,7 @@
+     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+         super().on_train_batch_end(trainer, pl_module, outputs, batch, batch_idx)
+         if batch_idx%100 == 0:
+-            print(f"Epoch {trainer.current_epoch} - train {batch_idx} / {self.total_train_batches} - {self.get_metrics(trainer, pl_module)}")
++            print(f"[{time.strftime('%H:%M:%S')}] Epoch {trainer.current_epoch} - train {batch_idx} / {self.total_train_batches} - {self.get_metrics(trainer, pl_module)}")
+ 
+     def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+         super().on_train_batch_end(trainer, pl_module, outputs, batch, batch_idx)
+@@ -51,13 +55,22 @@
+                 val_metrics[k]=v
+             else:
+                 other_metrics[k]=v
++        def _fmt(value):
++            # get_metrics() also carries `v_num`, which is the FIRST logger's version --
++            # an int under TensorBoard alone but a string (the wandb run id) as soon as a
++            # WandbLogger is attached, and `:.3f` raises on it.
++            try:
++                return f"{float(value):.3f}"
++            except (TypeError, ValueError):
++                return str(value)
++
+         print(f"\n###########  Epoch {trainer.current_epoch} ##########")
+         for k,v in train_metrics.items():
+-            print(f"{k},{v:.3f}")
++            print(f"{k},{_fmt(v)}")
+         for k,v in val_metrics.items():
+-            print(f"{k},{v:.3f}")
++            print(f"{k},{_fmt(v)}")
+         for k,v in other_metrics.items():
+-            print(f"{k},{v:.3f}")
++            print(f"{k},{_fmt(v)}")
+         print(f"###########\n")
+ 
+ class DrivoRAgent(AbstractAgent):
+@@ -91,7 +104,19 @@
+             self.bce_logit_loss = nn.BCEWithLogitsLoss()
+             self.b2d = config.b2d
+ 
+-            self.ray=True
++            # How the PDM sub-scores in the loss are computed. `ray` (upstream) starts a local
++            # ray cluster per agent -- i.e. per DDP rank -- and at 8 ranks on one node that
++            # breaks both ways: private clusters overload the node at startup (timeouts, then
++            # NCCL watchdog aborts), and one shared cluster thrashes, because ray workers are
++            # bound to a single driver, so eight drivers make it kill and respawn ~800 MB
++            # workers continuously (~1 min per step). `pool` is a persistent process pool per
++            # rank: no GCS, no ports, no cross-rank sharing. The scoring itself is the same
++            # function either way.
++            self.scorer = os.environ.get("DRIVOR_SCORER", "ray")
++            self.ray = self.scorer == "ray"
++            self.pool = None
++            self.pool_workers = int(os.environ.get("DRIVOR_SCORER_WORKERS", "6"))
++            self.pool_timeout = float(os.environ.get("DRIVOR_SCORER_TIMEOUT", "600"))
+ 
+             if self.ray:
+                 from navsim.planning.utils.multithreading.worker_ray_no_torch import RayDistributedNoTorch
+@@ -102,14 +127,18 @@
+ 
+             from .score_module.compute_navsim_score import get_scores
+ 
+-            metric_cache = MetricCacheLoader(Path(os.getenv("NAVSIM_EXP_ROOT") + "/train_metric_cache"))
++            # Metric caches are READ here, so they live with the dataset, not with the run
++            # outputs: NAVSIM_METRIC_CACHE_ROOT (falls back to NAVSIM_EXP_ROOT, the original
++            # navsim layout where run_metric_caching.py writes them next to the experiments).
++            metric_cache_root = os.getenv("NAVSIM_METRIC_CACHE_ROOT") or os.getenv("NAVSIM_EXP_ROOT")
++            metric_cache = MetricCacheLoader(Path(metric_cache_root + "/train_metric_cache"))
+             try:
+                 # add synthetic metric_cache
+-                metric_cache_synthetic_0 = MetricCacheLoader(Path(os.getenv("NAVSIM_EXP_ROOT") + "/train_metric_synthetic_reaction_pdm_v1.0-0"))
+-                metric_cache_synthetic_1 = MetricCacheLoader(Path(os.getenv("NAVSIM_EXP_ROOT") + "/train_metric_synthetic_reaction_pdm_v1.0-1"))
+-                metric_cache_synthetic_2 = MetricCacheLoader(Path(os.getenv("NAVSIM_EXP_ROOT") + "/train_metric_synthetic_reaction_pdm_v1.0-2"))
+-                metric_cache_synthetic_3 = MetricCacheLoader(Path(os.getenv("NAVSIM_EXP_ROOT") + "/train_metric_synthetic_reaction_pdm_v1.0-3"))
+-                metric_cache_synthetic_4 = MetricCacheLoader(Path(os.getenv("NAVSIM_EXP_ROOT") + "/train_metric_synthetic_reaction_pdm_v1.0-4"))
++                metric_cache_synthetic_0 = MetricCacheLoader(Path(metric_cache_root + "/train_metric_synthetic_reaction_pdm_v1.0-0"))
++                metric_cache_synthetic_1 = MetricCacheLoader(Path(metric_cache_root + "/train_metric_synthetic_reaction_pdm_v1.0-1"))
++                metric_cache_synthetic_2 = MetricCacheLoader(Path(metric_cache_root + "/train_metric_synthetic_reaction_pdm_v1.0-2"))
++                metric_cache_synthetic_3 = MetricCacheLoader(Path(metric_cache_root + "/train_metric_synthetic_reaction_pdm_v1.0-3"))
++                metric_cache_synthetic_4 = MetricCacheLoader(Path(metric_cache_root + "/train_metric_synthetic_reaction_pdm_v1.0-4"))
+ 
+                 self.train_metric_cache_paths_synthetic = metric_cache_synthetic_0.metric_cache_paths
+                 self.train_metric_cache_paths_synthetic.update(metric_cache_synthetic_0.metric_cache_paths)
+@@ -181,7 +210,7 @@
+     def forward(self, features: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+         return self._drivor_model(features)
+ 
+-    def compute_score(self, targets, proposals, test=True):
++    def compute_score(self, targets, proposals, test=True, return_target_scores=False):
+         if self.training:
+             metric_cache_paths = self.train_metric_cache_paths
+             metric_cache_paths_synthetic = self.train_metric_cache_paths_synthetic
+@@ -199,15 +228,21 @@
+                 "poses": poses,
+                 "test": test
+             }
+-            for token, poses in zip(targets["token"], proposals.cpu().numpy())
++            for token, poses in zip(targets["token"], proposals.float().cpu().numpy())
+         ]
+ 
+         if self.ray:
+             all_res = self.worker_map(self.worker, self.get_scores, data_points)
++        elif self.scorer == "pool":
++            all_res = self._pool_scores(data_points)
+         else:
+             all_res = self.get_scores(data_points)
+ 
+         target_scores = torch.FloatTensor(np.stack([res[0] for res in all_res])).to(proposals.device)
++        if return_target_scores:
++            # (B, N, 7) sub-scores of every proposal -- lets validation read the chosen
++            # trajectory's scores off the proposal scoring instead of scoring it again.
++            return target_scores
+ 
+         final_scores = target_scores[:, :, -1]
+ 
+@@ -234,15 +269,122 @@
+     ) -> Dict:
+         return self.loss(targets, pred, self._config, self.compute_score)
+ 
++    def _param_groups(self, lr: float):
++        """Split parameters so the image backbone can train at its own learning rate.
++
++        One flat group is right for the paper's own encoder, whose only trainable
++        backbone weights are zero-initialised LoRA adapters. It is wrong for a FULLY
++        fine-tuned pretrained backbone: the head is random and wants the full lr, while
++        the backbone carries the pretraining this whole experiment is measuring and is
++        destroyed by it -- the tokenizer pretraining itself runs the backbone at
++        lr/10 (configs: image_model_lr 3e-5 against lr 3e-4).
++
++        `backbone_lr_mult` (1.0 = one flat group, the previous behaviour) sets the ratio.
++        LoRA adapters count as head, not backbone: they are new random parameters, and
++        the frozen weights underneath them cannot drift whatever lr they get.
++        """
++        mult = self._lr_args.get("backbone_lr_mult", 1.0)
++        model = self._drivor_model
++        backbone = getattr(model, "hist_image_model", None)
++        if mult == 1.0 or backbone is None:
++            return [{"params": [p for p in model.parameters() if p.requires_grad], "lr": lr}]
++
++        lora_ids = set()
++        for attr in ("lora_w_as", "lora_w_bs"):
++            for p in getattr(model, attr, nn.ModuleList()).parameters():
++                lora_ids.add(id(p))
++        backbone_ids = {id(p) for p in backbone.parameters()} - lora_ids
++
++        groups = {"backbone": [], "head": []}
++        for p in model.parameters():
++            if not p.requires_grad:
++                continue
++            groups["backbone" if id(p) in backbone_ids else "head"].append(p)
++        log.info(
++            "param groups: backbone %d tensors @ lr=%.2e (x%.3g), head %d tensors @ lr=%.2e",
++            len(groups["backbone"]), lr * mult, mult, len(groups["head"]), lr,
++        )
++        return [
++            {"params": groups["head"], "lr": lr},
++            {"params": groups["backbone"], "lr": lr * mult},
++        ]
++
++    def _pool_scores(self, data_points):
++        """get_scores over a persistent per-rank process pool, in input order.
++
++        Created lazily, in the process that scores, so no rank ever inherits another's
++        pool. Workers come from a forkserver (see _start_pool), never from a plain fork of
++        this process: it holds a CUDA context and NCCL threads, and forking a
++        multi-threaded process can deadlock the child on a lock some thread held.
++        """
++        if self.pool is None:
++            self._start_pool()
++        # Workers left over once every sample has one also split a sample's proposals: each
++        # proposal is scored on its own (progress is normalised by the PDM reference, not by
++        # the other proposals), so the pieces concatenate to exactly the whole-sample result.
++        # Without it a rank at batch 4 keeps 4 of its workers busy, and the step waits ~0.5 s
++        # per sample on 64 proposals scored serially (measured: 73% of the step).
++        pieces = max(1, self.pool_workers // max(1, len(data_points)))
++        tasks, owner = [], []
++        for d, point in enumerate(data_points):
++            bounds = np.linspace(0, len(point["poses"]), min(pieces, len(point["poses"])) + 1).astype(int)
++            for lo, hi in zip(bounds[:-1], bounds[1:]):
++                tasks.append(dict(point, poses=point["poses"][lo:hi]))
++                owner.append(d)
++        n = max(1, min(self.pool_workers, len(tasks)))
++        chunks = [tasks[i::n] for i in range(n)]
++        # A timeout, so a stalled pool raises in the log instead of holding eight GPUs in an
++        # NCCL wait until the walltime -- which is how the first pool test ended, silently.
++        results = list(self.pool.map(self.get_scores, chunks, timeout=self.pool_timeout))
++        # undo the round-robin split: element j of chunk i is tasks[j * n + i]
++        flat = [None] * len(tasks)
++        for i, chunk_res in enumerate(results):
++            for j, r in enumerate(chunk_res):
++                flat[j * n + i] = r
++        # glue each sample's pieces back together, in proposal order
++        out = [[] for _ in data_points]
++        for d, r in zip(owner, flat):
++            out[d].append(r)
++        return [tuple(np.concatenate(parts, axis=0) for parts in zip(*pieces_res)) for pieces_res in out]
++
++    def _start_pool(self):
++        """Start the scorer pool, and warm it up so its cost is paid (and logged) once.
++
++        BLAS/OpenMP are pinned to one thread in the workers BEFORE they spawn -- they inherit
++        os.environ and import numpy/torch at startup, so setting it later does nothing. Ray
++        does the same for its workers by default; without it, 8 ranks x 6 workers would each
++        start ~128 threads on a 128-core node that is also running the dataloaders. The
++        parent's own libraries are already initialised, so this does not change it.
++        """
++        import multiprocessing
++        from concurrent.futures import ProcessPoolExecutor, wait
++
++        for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
++            os.environ[var] = "1"
++        rank = os.environ.get("LOCAL_RANK", os.environ.get("SLURM_LOCALID", "0"))
++        t0 = time.time()
++        # forkserver, preloading ONLY the scorer: every worker is then forked from one small,
++        # single-threaded, CUDA-free server process. `spawn` instead re-imports __main__ in
++        # each worker -- here the whole Hydra/Lightning entrypoint, 12 x 8 times per node.
++        # (The default forkserver preload is ['__main__']; replacing it is the point.)
++        ctx = multiprocessing.get_context("forkserver")
++        ctx.set_forkserver_preload(["navsim.agents.drivoR.score_module.compute_navsim_score"])
++        self.pool = ProcessPoolExecutor(max_workers=self.pool_workers, mp_context=ctx)
++        # One trivial task per worker forces every worker to spawn and import the scorer.
++        wait([self.pool.submit(self.get_scores, []) for _ in range(self.pool_workers)],
++             timeout=self.pool_timeout)
++        log.info("rank %s: scorer pool of %d workers ready in %.1f s",
++                 rank, self.pool_workers, time.time() - t0)
++
+     def get_optimizers(self):
+ 
+         global_batchsize = self.batch_size * self.num_gpus
++        lr = self._lr_args["base_lr"] * math.sqrt(global_batchsize / self._lr_args["base_batch_size"])
++        wd = self._lr_args.get("weight_decay", 0.01)  # torch's AdamW default, as upstream
+         if self._lr_args["name"] == "Adam":
+-            lr = self._lr_args["base_lr"] * math.sqrt(global_batchsize / self._lr_args["base_batch_size"])
+-            optimizer = torch.optim.Adam(self._drivor_model.parameters(), lr=lr)
++            optimizer = torch.optim.Adam(self._param_groups(lr), lr=lr)
+         elif self._lr_args["name"] == "AdamW":
+-            lr = self._lr_args["base_lr"] * math.sqrt(global_batchsize / self._lr_args["base_batch_size"])
+-            optimizer = torch.optim.AdamW(self._drivor_model.parameters(), lr=lr)
++            optimizer = torch.optim.AdamW(self._param_groups(lr), lr=lr, weight_decay=wd)
+         else:
+             raise NotImplementedError
+ 
+@@ -285,14 +427,27 @@
+                                         mode="max"
+                                         )
+         
+-        checkpoint_cb = ModelCheckpoint(save_last=True)
++        # Every epoch, not only after a validation: with check_val_every_n_epoch=5 Lightning skips the
++        # train-epoch-end save, so a crash in epoch 4's validation lost 4 epochs.
++        checkpoint_cb = ModelCheckpoint(save_last=True, save_on_train_epoch_end=True)
+ 
+         lr_monitor = LearningRateMonitor(logging_interval="step", 
+                                             log_momentum=False,
+                                             log_weight_decay=False)
+-        
++
++        # Keep a checkpoint every N epochs (DRIVOR_CKPT_EVERY, off by default), so that runs
++        # trained on navtrain+navval -- whose in-training val/* is a training-set score -- can
++        # be followed on navtest by scoring each one separately.
++        # For watching only: choosing among them on navtest would tune on
++        # the test set.
++        every = int(os.environ.get("DRIVOR_CKPT_EVERY", "0"))
++        periodic = []
++        if every > 0:
++            periodic = [ModelCheckpoint(every_n_epochs=every, save_top_k=-1,
++                                        filename="epoch{epoch:02d}", auto_insert_metric_name=False)]
++
+         if self.progress_bar:
+-            return [checkpoint_cb_best, checkpoint_cb, lr_monitor]
++            return [checkpoint_cb_best, checkpoint_cb, lr_monitor] + periodic
+         else:
+             progress_bar = LitProgressBar()
+-            return [checkpoint_cb_best, checkpoint_cb, progress_bar, lr_monitor]
++            return [checkpoint_cb_best, checkpoint_cb, progress_bar, lr_monitor] + periodic
+--- a/navsim/agents/drivoR/drivor_features.py
++++ b/navsim/agents/drivoR/drivor_features.py
+@@ -5,6 +5,67 @@
+ import numpy.typing as npt
+ 
+ import torch
++
++
++def compute_plucker_embeddings(
++    cam_Ks: List[torch.Tensor],
++    lidar2cams: List[torch.Tensor],
++    image_size: Tuple[int, int],
++    patch_size: int = 14,
++) -> torch.Tensor:
++    """Compute Plücker ray embeddings for N cameras in the LiDAR frame.
++
++    Args:
++        cam_Ks: list of (3, 3) intrinsic tensors, already scaled to image_size
++        lidar2cams: list of (4, 4) lidar-to-camera extrinsic tensors
++        image_size: (W, H) in PIL convention
++        patch_size: ViT patch size; embeddings are produced at patch resolution
++
++    Returns:
++        (N, 6, H//patch_size, W//patch_size) float32 tensor in LiDAR frame
++    """
++    W, H = image_size
++    Ph, Pw = H // patch_size, W // patch_size
++
++    # Pixel coordinates at patch centres (in image-pixel units)
++    pos_y, pos_x = np.meshgrid(
++        (np.arange(Ph) + 0.5) * patch_size,
++        (np.arange(Pw) + 0.5) * patch_size,
++        indexing="ij",
++    )  # (Ph, Pw)
++    pixels = np.stack(
++        [pos_x.ravel(), pos_y.ravel(), np.ones(Ph * Pw)], axis=0
++    )  # (3, Ph*Pw)
++
++    plucker_list = []
++    for K_t, l2c_t in zip(cam_Ks, lidar2cams):
++        K = K_t.numpy() if isinstance(K_t, torch.Tensor) else K_t
++        l2c = l2c_t.numpy() if isinstance(l2c_t, torch.Tensor) else l2c_t
++
++        R_lc = l2c[:3, :3]  # rotation: lidar → camera
++        t_lc = l2c[:3, 3]   # translation: lidar → camera
++
++        # Ray directions in camera frame, normalised
++        d_cam = np.linalg.inv(K) @ pixels  # (3, Ph*Pw)
++        d_cam /= np.linalg.norm(d_cam, axis=0, keepdims=True)
++
++        # Camera origin in LiDAR frame: C = -R^T t
++        C_lidar = -R_lc.T @ t_lc  # (3,)
++
++        # Ray directions in LiDAR frame: R^T d_cam
++        d_lidar = R_lc.T @ d_cam  # (3, Ph*Pw)
++
++        # Plücker moment: m = C × d
++        moments = np.cross(
++            np.broadcast_to(C_lidar[:, None], d_lidar.shape).T, d_lidar.T
++        ).T  # (3, Ph*Pw)
++
++        plucker = np.concatenate([d_lidar, moments], axis=0).reshape(6, Ph, Pw)
++        plucker_list.append(plucker)
++
++    return torch.from_numpy(np.stack(plucker_list)).float()  # (N, 6, Ph, Pw)
++
++
+ # from torchvision import transforms
+ 
+ from shapely import affinity
+@@ -27,9 +88,56 @@
+ from PIL import Image
+ from scipy.interpolate import CubicSpline
+ 
++import math
++
++from lord.geometry.tiling import fixed_grid_tile_specs, free_tile_spec, hfov_deg
++from lord.geometry.virtual_pinhole import pinhole_lens, render_tiles
++
++
++def _sample_tile_spec(f_src, W_src, H_src, f_c, n_w, n_h, patch_size=14, fov=None):
++    """One tile at a random pose fully inside the source field of view.
++
++    Same draw as the pretraining sampler
++    (``Py123dBEVVehicles._sample_tile_spec``): yaw first, then a pitch range that narrows
++    off-axis as ``tan(phi_max) = tan(beta) cos(psi)``, so the tile's corners stay in the frame.
++    Uses torch's RNG, which the dataloader seeds per worker. ``fov`` is the lens's real field
++    (``pinhole_lens``) when tiles are rendered through the distortion; None = the pinhole ``f_src``.
++    """
++    spec = free_tile_spec(f_c, n_w, n_h, 0.0, 0.0, f_src, patch_size=patch_size)
++    if fov is None:
++        fov_h, half_v = hfov_deg(f_src, W_src), hfov_deg(f_src, H_src) / 2.0
++    else:  # symmetric pitch draw, so the tighter vertical side
++        fov_h, half_v = fov[0], min(fov[1])
++    psi_max = max(0.0, fov_h / 2.0 - spec.t_h_deg)
++    psi = (2.0 * torch.rand(1).item() - 1.0) * psi_max
++    phi_lim = math.degrees(math.atan(math.tan(math.radians(half_v)) * math.cos(math.radians(psi))))
++    phi_max = max(0.0, phi_lim - spec.t_v_deg)
++    phi = (2.0 * torch.rand(1).item() - 1.0) * phi_max
++    return free_tile_spec(f_c, n_w, n_h, psi, phi, f_src, patch_size=patch_size)
++
++
+ class DrivoRFeatureBuilder(AbstractFeatureBuilder):
+     def __init__(self, config: Dict):
+         self._config = config
++        # Tiles are separate views fed to the LoRD tokenizer, which merges any number of
++        # them; the img_encoder backbone has one scene embedding per physical camera instead.
++        assert not (getattr(config, "tiling", False)
++                    and getattr(config, "tokenizer_mode", "img_encoder") == "img_encoder"), (
++            "tiling needs a LoRD tokenizer mode; img_encoder expects one view per camera")
++        self._tile_specs_cache = {}
++        # Which split this builder feeds. Only the train_* tiling keys read it: run_training_full
++        # marks the TRAINING dataset's builders "train"; validation and evaluation keep "test",
++        # and always see the fixed grid of every loaded camera.
++        self._split = "test"
++        if getattr(config, "tiling", False):
++            assert 0.0 <= config.train_focal_jitter < 1.0, config.train_focal_jitter
++            assert 0.0 <= config.train_grid_pose_prob <= 1.0, config.train_grid_pose_prob
++            assert config.train_tiles is None or config.train_grid_pose_prob == 0.0, (
++                "train_grid_pose_prob redraws the fixed grid; with train_tiles set every tile is "
++                "already at a random pose")
++
++    def set_split(self, split: str) -> None:
++        self._split = split
+ 
+     def get_unique_name(self) -> str:
+         """Inherited, see superclass."""
+@@ -78,6 +186,31 @@
+         # this is a change for the focus front cam
+         cameras = [cameras.cam_f0, cameras.cam_b0, cameras.cam_l0, cameras.cam_l1, cameras.cam_l2, cameras.cam_r0, cameras.cam_r1, cameras.cam_r2]
+ 
++        front_camera = cameras[0]
++        tiling = getattr(self._config, "tiling", False)
++        train_tiling = tiling and self._split == "train"
++        # Training only, train_cameras: the front camera plus random other loaded cameras (the
++        # loaded ones are the configured cam_* keys). Evaluation always uses every loaded camera.
++        if train_tiling and self._config.train_cameras is not None:
++            front, others = cameras[0], [c for c in cameras[1:] if c.image is not None]
++            num_others = min(len(others), max(0, int(self._config.train_cameras) - 1))
++            keep = sorted(torch.randperm(len(others))[:num_others].tolist())
++            cameras = ([front] if front.image is not None else []) + [others[i] for i in keep]
++        # Training only, train_tiles: that many tiles at random poses, split evenly over the
++        # sample's cameras (20 on 4 cameras = 5 each). null = the fixed grid, as in evaluation.
++        random_tiles = train_tiling and self._config.train_tiles is not None
++        if random_tiles:
++            loaded = [c for c in cameras if c.image is not None]
++            # train_front_tiles: the front camera's quota, the rest split evenly over the other cameras
++            # (20 with 5 in front, on 8 cameras: 5, then 2 or 3 each).
++            front_tiles = getattr(self._config, "train_front_tiles", None)
++            quota = front_tiles is not None and len(loaded) > 1 and loaded[0] is front_camera
++            others = len(loaded) - 1 if quota else len(loaded)
++            base, extra = divmod(int(self._config.train_tiles) - (int(front_tiles) if quota else 0), others)
++            tiles_per_camera = [base] * others
++            for i in torch.randperm(others)[:extra].tolist():
++                tiles_per_camera[i] += 1
++            tile_counts = iter(([int(front_tiles)] if quota else []) + tiles_per_camera)
+         images = []
+         cam_Ks = []
+         lidar2cams = []
+@@ -85,48 +218,58 @@
+             if cam.image is None:
+                 continue
+ 
+-            im = Image.fromarray(cam.image)
+-            cam_K = np.array(cam.intrinsics)
+             sensor2lidar_rotation = np.asarray(cam.sensor2lidar_rotation)
+             sensor2lidar_translation = np.asarray(cam.sensor2lidar_translation)
+             sensor2lidar_rt = np.eye(4)
+             sensor2lidar_rt[:3, :3] = sensor2lidar_rotation
+             sensor2lidar_rt[:3, 3] = sensor2lidar_translation
+-            lidar2cam_rt = np.linalg.inv(sensor2lidar_rt)
+ 
+-            # intrinsics resize
+-            original_size = im.size
+-            cam_K = cam_K.clone() if isinstance(cam_K, torch.Tensor) else cam_K.copy() # torch.Size([8, 3, 3])
+-            cam_K[0, 0] = cam_K[0, 0] * self._config.image_size[0] / original_size[0]
+-            cam_K[1, 1] = cam_K[1, 1] * self._config.image_size[1] / original_size[1]
+-            cam_K[0, 2] = cam_K[0, 2] * self._config.image_size[0] / original_size[0]
+-            cam_K[1, 2] = cam_K[1, 2] * self._config.image_size[1] / original_size[1]
+-
+-            # image resize
+-            im = im.resize(self._config.image_size)
+-
+-            # PIL to numpy and normalize
+-            im = np.asarray(im, dtype=np.float32) / 255.0
+-            mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+-            std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+-            im = (im - mean) / std
+-
+-            # convert to torch
+-            im = torch.from_numpy(im).permute(2, 0, 1)
+-            cam_K = torch.from_numpy(cam_K)
+-            lidar2cam_rt = torch.from_numpy(lidar2cam_rt)
+-
+-            images.append(im)
+-            cam_Ks.append(cam_K)
+-            lidar2cams.append(lidar2cam_rt)
++            if random_tiles:
++                views = self._render_random_tiles(cam.image, np.array(cam.intrinsics, dtype=np.float64),
++                                                  next(tile_counts), distortion=cam.distortion)
++            elif tiling:
++                # train_grid_pose_prob: one draw per camera, as in the perception datasets; a
++                # redrawn camera has all of its grid tiles at random poses.
++                pose_augment = (train_tiling and self._config.train_grid_pose_prob > 0
++                                and torch.rand(1).item() < self._config.train_grid_pose_prob)
++                views = self._render_tiles(cam.image, np.array(cam.intrinsics, dtype=np.float64),
++                                           pose_augment=pose_augment, distortion=cam.distortion)
++            else:
++                views = [self._resize_view(cam.image, np.array(cam.intrinsics))]
++
++            for im, cam_K, R_tile in views:
++                # A tile is the source camera rotated in its own frame, so the rotation
++                # right-multiplies the camera-to-lidar one (TileSpec.R_tile: tile -> source).
++                view2lidar_rt = sensor2lidar_rt.copy()
++                view2lidar_rt[:3, :3] = sensor2lidar_rt[:3, :3] @ R_tile
++                lidar2cam_rt = np.linalg.inv(view2lidar_rt)
++
++                # numpy to normalized torch
++                im = np.asarray(im, dtype=np.float32) / 255.0
++                mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
++                std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
++                im = (im - mean) / std
++
++                images.append(torch.from_numpy(im).permute(2, 0, 1))
++                cam_Ks.append(torch.from_numpy(cam_K))
++                lidar2cams.append(torch.from_numpy(lidar2cam_rt))
+ 
+ 
+         # Collect all camera images in a list for easier processing
+         data = {
+             "image": torch.stack(images),
+             "cam_K": torch.stack(cam_Ks),
+-            "world_2_cam": torch.stack(lidar2cams)
++            "world_2_cam": torch.stack(lidar2cams),
+         }
++
++        # Plücker embeddings required for LoRD tokenizer backbone modes
++        tokenizer_mode = getattr(self._config, "tokenizer_mode", "img_encoder")
++        if tokenizer_mode != "img_encoder":
++            patch_size = getattr(self._config, "tokenizer_patch_size", 14)
++            view_size = (images[0].shape[2], images[0].shape[1])  # (W, H): image_size or the tile
++            data["cam_emb"] = compute_plucker_embeddings(
++                cam_Ks, lidar2cams, view_size, patch_size=patch_size
++            )  # (N, 6, H//patch_size, W//patch_size)
+         
+         # raise NotImplementedError
+ 
+@@ -141,6 +284,88 @@
+ 
+         return data
+ 
++    def _resize_view(self, image, cam_K):
++        """Baseline view: the whole camera resized to ``image_size``, K scaled per axis."""
++        im = Image.fromarray(image)
++        original_size = im.size
++        cam_K = cam_K.copy()
++        cam_K[0, 0] = cam_K[0, 0] * self._config.image_size[0] / original_size[0]
++        cam_K[1, 1] = cam_K[1, 1] * self._config.image_size[1] / original_size[1]
++        cam_K[0, 2] = cam_K[0, 2] * self._config.image_size[0] / original_size[0]
++        cam_K[1, 2] = cam_K[1, 2] * self._config.image_size[1] / original_size[1]
++        return im.resize(self._config.image_size), cam_K, np.eye(3)
++
++    def _lens(self, cam_K, distortion, W_src, H_src):
++        """``(project, fov)`` of the camera's lens when ``tiling_source_distortion`` (nuPlan:
++        k1 = -0.36), else ``(None, None)``: tiles read the frame as an ideal pinhole, as before."""
++        if not getattr(self._config, "tiling_source_distortion", False):
++            return None, None
++        return pinhole_lens(cam_K, distortion, W_src, H_src)
++
++    def _render_tiles(self, image, cam_K, pose_augment=False, distortion=None):
++        """Tiled view: fixed-size tiles at one isotropic focal, warped from the native frame.
++
++        Every tile is ``tile_patches`` patches at exactly ``tiling_focal``, and the tile count
++        follows from the camera's FOV (see ``fixed_grid_tile_specs``). The layout depends only on
++        the intrinsics, which are constant across nuPlan, so it is computed once per camera model.
++        Lens distortion is modelled with ``tiling_source_distortion`` (tile poses inside the lens's
++        real field, pixels rendered through it), else ignored as in the resize path.
++
++        ``pose_augment`` keeps the grid's tile count, size and focal but draws every tile's pose
++        at random inside the frame (``_sample_tile_spec``).
++        """
++        H_src, W_src = image.shape[:2]
++        project, fov = self._lens(cam_K, distortion, W_src, H_src)
++        key = (round(float(cam_K[0, 0]), 3), W_src, H_src, fov is not None)
++        if key not in self._tile_specs_cache:
++            n_h, n_w = self._config.tile_patches
++            self._tile_specs_cache[key] = fixed_grid_tile_specs(
++                float(cam_K[0, 0]), W_src, H_src, n_w=n_w, n_h=n_h,
++                f_c=float(self._config.tiling_focal),
++                patch_size=getattr(self._config, "tokenizer_patch_size", 14),
++                force_odd_rows=self._config.tiling_odd_rows,
++                fov_deg=fov,
++            )
++        specs = self._tile_specs_cache[key]
++        if pose_augment:
++            specs = [_sample_tile_spec(float(cam_K[0, 0]), W_src, H_src, s.f_c, s.n_w, s.n_h,
++                                       patch_size=getattr(self._config, "tokenizer_patch_size", 14),
++                                       fov=fov)
++                     for s in specs]
++        rendered = render_tiles(image, cam_K, specs,
++                                allow_upsample=getattr(self._config, "tiling_allow_upsample", False),
++                                project=project)
++        return [(tile, spec.K_tile, spec.R_tile) for spec, (tile, _) in zip(specs, rendered)]
++
++    def _render_random_tiles(self, image, cam_K, num_tiles, distortion=None):
++        """``num_tiles`` tiles of ``tile_patches`` patches at random poses inside the frame.
++
++        The focal is ``tiling_focal``, or ``tiling_focal * U(1 - j, 1 + j)`` per tile with
++        ``train_focal_jitter`` j > 0, capped at the camera's own focal unless
++        ``tiling_allow_upsample``. Tiles sharing a focal share one prefilter (one
++        ``render_tiles`` call); jittered tiles are rendered one by one.
++        """
++        H_src, W_src = image.shape[:2]
++        n_h, n_w = self._config.tile_patches
++        patch_size = getattr(self._config, "tokenizer_patch_size", 14)
++        jitter = float(self._config.train_focal_jitter)
++        f_src = float(cam_K[0, 0])
++        project, fov = self._lens(cam_K, distortion, W_src, H_src)
++        specs = []
++        for _ in range(num_tiles):
++            f_c = float(self._config.tiling_focal)
++            if jitter > 0:
++                f_c *= 1.0 + jitter * (2.0 * torch.rand(1).item() - 1.0)
++            if not getattr(self._config, "tiling_allow_upsample", False):
++                f_c = min(f_c, f_src)
++            specs.append(_sample_tile_spec(f_src, W_src, H_src, f_c, n_w, n_h, patch_size=patch_size,
++                                           fov=fov))
++        if jitter > 0:
++            rendered = [render_tiles(image, cam_K, [s], allow_upsample=True, project=project)[0]
++                        for s in specs]
++        else:
++            rendered = render_tiles(image, cam_K, specs, allow_upsample=True, project=project)
++        return [(tile, s.K_tile, s.R_tile) for s, (tile, _) in zip(specs, rendered)]
+ 
+     def _get_lidar_feature(self, agent_input: AgentInput) -> torch.Tensor:
+         """
+--- a/navsim/agents/drivoR/drivor_model.py
++++ b/navsim/agents/drivoR/drivor_model.py
+@@ -1,16 +1,68 @@
+ from typing import Dict
++import itertools
++import math
+ import numpy as np
+ import torch
+ import torch.nn as nn
++import torch.utils.checkpoint
++from einops import rearrange
+ from .score_module.scorer import Scorer
+ from .transformer_decoder import TransformerDecoder, TransformerDecoderScorer
+-from .layers.image_encoder.dinov2_lora import ImgEncoder
++from .layers.image_encoder.dinov2_lora import ImgEncoder, _LoRA_qkv_timm
++from .layers.image_encoder.grid_mask import GridMask
+ from .layers.utils.mlp import MLP
+ from navsim.agents.drivoR.utils import pylogger
++from lord.models.tokenizer import SceneTokenizer, Tokenizer, build_image_backbone
++from lord.models.modules import Preprocessing
+ log = pylogger.get_pylogger(__name__)
+ import logging
+ # log.setLevel(logging.DEBUG)
+ 
++def checkpoint_vit_blocks(vit: nn.Module) -> None:
++    """Gradient checkpointing on each ViT block, recomputing it during backward. Patches `forward` rather than wrapping the
++    module, so that the state-dict keys stay those of a drivoR checkpoint. A ViT-L at 3 x 20 tiles x 8 samples per GPU
++    does not fit in a GH200's 95 GB otherwise."""
++
++    def checkpointed(block_forward):
++        def forward(x):
++            if torch.is_grad_enabled() and x.requires_grad:
++                return torch.utils.checkpoint.checkpoint(block_forward, x, use_reentrant=False)
++            return block_forward(x)
++        return forward
++
++    for block in vit.blocks:
++        block.forward = checkpointed(block.forward)
++
++
++class _TimmDinoBackbone(nn.Module):
++    """timm DINOv2 (``vit_*_dinov2`` / ``vit_*_reg4_dinov2``) behind the hub model's interface.
++
++    ``forward_features(images)["x_norm_patchtokens"]`` drops the class and register tokens, and
++    ``blocks`` is exposed for LoRA. Loads like drivoR's ``ImgEncoder``: the local safetensors file
++    if there is one, else the Hugging Face cache.
++    """
++
++    def __init__(self, model_name, model_weights, image_size):
++        super().__init__()
++        import timm
++        kwargs = dict(pretrained=True, img_size=(image_size[1], image_size[0]), num_classes=0)
++        try:
++            self.model = timm.create_model(model_name, pretrained_cfg_overlay={"file": model_weights}, **kwargs)
++        except Exception:
++            self.model = timm.create_model(model_name, **kwargs)
++        self.num_features = self.model.num_features
++        self.patch_size = self.model.patch_embed.patch_size[0]
++        self._num_prefix_tokens = self.model.num_prefix_tokens
++
++    @property
++    def blocks(self):
++        return self.model.blocks
++
++    def forward_features(self, images):
++        tokens = self.model.forward_features(images)  # (B, prefix + P, C), final norm applied
++        return {"x_norm_patchtokens": tokens[:, self._num_prefix_tokens:]}
++
++
+ class DrivoRModel(nn.Module):
+     def __init__(self, config):
+         super().__init__()
+@@ -46,15 +98,26 @@
+             self.num_lidar += 1
+ 
+         # create the image backbone
+-        if self.num_cams > 0:
+-            config_image_backbone = config["image_backbone"]
+-            config_image_backbone["image_size"] = config["image_size"]
+-            config_image_backbone["num_scene_tokens"] = config["num_scene_tokens"]
+-            config_image_backbone["tf_d_model"] = config["tf_d_model"]
+-            self.image_backbone = ImgEncoder(config_image_backbone)
+-            self.scene_embeds = nn.Parameter(torch.randn(1, self.num_cams, self._config.num_scene_tokens, self.image_backbone.num_features)*1e-6, requires_grad=True)
++        self.tokenizer_mode = config.get("tokenizer_mode", "img_encoder")
+ 
+-            # print("self.scene_embeds ", self.scene_embeds)
++        if self.num_cams > 0:
++            if self.tokenizer_mode == "img_encoder":
++                config_image_backbone = config["image_backbone"]
++                config_image_backbone["image_size"] = config["image_size"]
++                config_image_backbone["num_scene_tokens"] = config["num_scene_tokens"]
++                config_image_backbone["tf_d_model"] = config["tf_d_model"]
++                self.image_backbone = ImgEncoder(config_image_backbone)
++                self.scene_embeds = nn.Parameter(torch.randn(1, self.num_cams, self._config.num_scene_tokens, self.image_backbone.num_features)*1e-6, requires_grad=True)
++            else:
++                self._build_lord_tokenizer(config)
++                # DrivoR's ImgEncoder masks every training image with GridMask (prob 0.7,
++                # dinov2_lora.py); the tokenizer path bypasses ImgEncoder and so trained on clean
++                # images. tokenizer_grid_mask applies the identical augmentation here. Off by
++                # default so earlier runs stay reproducible; GridMask is a no-op in eval mode.
++                self.hist_grid_mask = (
++                    GridMask(True, True, rotate=1, offset=False, ratio=0.5, mode=1, prob=0.7)
++                    if config.get("tokenizer_grid_mask", False) else None
++                )
+ 
+         # create the lidar backbone
+         if self.num_lidar > 0:
+@@ -63,7 +126,7 @@
+             config_lidar_backbone["num_scene_tokens"] = config["num_scene_tokens"]
+             config_lidar_backbone["tf_d_model"] = config["tf_d_model"]
+             self.lidar_backbone = ImgEncoder(config_lidar_backbone)
+-            self.lidar_scene_embeds = nn.Parameter(torch.randn(1, self.num_lidar, self._config.num_scene_tokens, self.image_backbone.num_features)*1e-6, requires_grad=True)
++            self.lidar_scene_embeds = nn.Parameter(torch.randn(1, self.num_lidar, self._config.num_scene_tokens, self.lidar_backbone.num_features)*1e-6, requires_grad=True)
+ 
+         # ego status encoder
+         if self._config.full_history_status:
+@@ -104,6 +167,225 @@
+         self.b2d=config.b2d
+ 
+ 
++    def _build_lord_tokenizer(self, config) -> None:
++        """Initialise the LoRD tokenizer backbone.
++
++        Two independent choices:
++
++        - initialisation: ``tokenizer_checkpoint`` (a SceneTokenizer) with its weights, the
++          same checkpoint's architecture without its weights (``tokenizer_pretrained: false``),
++          or no checkpoint (a random Tokenizer on the ``tokenizer_image_backbone`` DINOv2,
++          sized by the ``tokenizer_*`` keys);
++        - adaptation, ``tokenizer_mode``: ``frozen`` (nothing trains, needs pretrained
++          weights), ``lora`` (backbone frozen except LoRA adapters, the tokenizer trains -- or,
++          with ``tokenizer_lora_attention``, is frozen too except LoRA on its attentions) or
++          ``finetune`` (everything trains).
++
++        The paper's own perception module is "a DINOv2 ViT-S encoder, LoRA finetuned
++        (rank 32)", and its Table 4b finds LoRA beats both a frozen and a fully fine-tuned
++        backbone -- ``lora`` applies that recipe to our backbone, pretrained or not.
++        """
++        checkpoint_path = config.get("tokenizer_checkpoint", None)
++        assert self.tokenizer_mode in ("frozen", "lora", "finetune"), (
++            f"tokenizer_mode={self.tokenizer_mode!r}: expected img_encoder, frozen, lora or finetune")
++        assert self.tokenizer_mode != "frozen" or (
++            checkpoint_path is not None and config.get("tokenizer_pretrained", True)), (
++            "tokenizer_mode=frozen needs pretrained weights (tokenizer_checkpoint, tokenizer_pretrained=true)")
++
++        if checkpoint_path is not None and not config.get("tokenizer_pretrained", True):
++            # "No pretraining", architecture-matched: the SceneTokenizer the checkpoint
++            # DESCRIBES (its saved hyper-parameters -- token count, width, routing, ...) but
++            # none of its weights. The tokenizer is randomly initialised and the backbone is
++            # plain hub DINOv2, as constructed; the checkpoint's own backbone was fine-tuned
++            # during tokenizer pretraining and would leak it back in. The only difference from
++            # the pretrained arm is then the pretraining itself.
++            import inspect
++            hp = dict(torch.load(checkpoint_path, map_location="cpu", weights_only=False)["hyper_parameters"])
++            init_args = inspect.signature(SceneTokenizer.__init__).parameters
++            if not any(a.kind == a.VAR_KEYWORD for a in init_args.values()):
++                hp = {k: v for k, v in hp.items() if k in init_args}
++            # Optional overrides of the token count (tokenizer_num_tokens) and width
++            # (tokenizer_token_dim), applied wherever the tokenizer/decoder builders take them:
++            # the same architecture otherwise.
++            import functools
++            for cfg_key, kw in (("tokenizer_num_tokens", "num_tokens"), ("tokenizer_token_dim", "token_dim")):
++                val = config.get(cfg_key, None)
++                if val is None:
++                    continue
++                for key in ("tokenizer", "decoder"):
++                    v = hp.get(key)
++                    if isinstance(v, functools.partial) and kw in v.keywords:
++                        hp[key] = functools.partial(v.func, *v.args, **{**v.keywords, kw: int(val)})
++                    elif isinstance(v, dict) and kw in v:
++                        hp[key] = {**v, kw: int(val)}
++            scene_tok = SceneTokenizer(**hp)
++            log.info("tokenizer_pretrained=false: %s architecture, random init (%d tokens x %d)",
++                     checkpoint_path, scene_tok.tokenizer.num_tokens, scene_tok.tokenizer.token_dim)
++            self.hist_image_model = scene_tok.image_model
++            self.hist_tokenizer = scene_tok.tokenizer
++            self.hist_pixelshuffle = scene_tok.pixelshuffle
++            self.hist_patch_size = scene_tok.patch_size
++            del scene_tok
++        elif checkpoint_path is not None:
++            # strict=False only for the parts drivoR discards: older checkpoints saved buffers
++            # of the BEV-loss decoder persistently (e.g. decoder.query_generator.
++            # local_grid_homo, which the current code rebuilds at construction), so a strict
++            # load of a May-2026 checkpoint fails on a key nothing here reads. The parts it
++            # KEEPS must still match exactly -- checked below, because a silently skipped
++            # backbone or tokenizer weight would mean training on a partly random tokenizer.
++            scene_tok = SceneTokenizer.load_from_checkpoint(
++                # On the CPU: Lightning otherwise restores onto the saved device, so every DDP rank of a node would load
++                # the whole checkpoint (teacher included) onto GPU 0. The trainer moves the model to its rank's GPU.
++                checkpoint_path, weights_only=False, strict=False, map_location="cpu"
++            )
++            ckpt_keys = set(torch.load(checkpoint_path, map_location="cpu", weights_only=False)["state_dict"])
++            kept = ("image_model.", "tokenizer.", "pixelshuffle.")
++            mismatched = sorted(k for k in ckpt_keys ^ set(scene_tok.state_dict()) if k.startswith(kept))
++            if mismatched:
++                raise RuntimeError(
++                    f"tokenizer checkpoint {checkpoint_path} does not match the current "
++                    f"SceneTokenizer on the parts drivoR uses: {mismatched[:10]}"
++                )
++            self.hist_image_model = scene_tok.image_model
++            self.hist_tokenizer = scene_tok.tokenizer
++            # DrivoR images are already ImageNet-normalised; skip double normalisation
++            self.hist_pixelshuffle = scene_tok.pixelshuffle  # may be None
++            self.hist_patch_size = scene_tok.patch_size
++            del scene_tok
++        else:
++            # No checkpoint: a random Tokenizer on a pretrained DINOv2.
++            backbone_name = config.get("tokenizer_image_backbone", "timm/vit_small_patch14_reg4_dinov2.lvd142m")
++            if backbone_name.startswith("timm/"):
++                # The timm DINOv2 drivoR's own encoder uses (image_backbone.model_weights),
++                # behind the hub model's interface.
++                self.hist_image_model = _TimmDinoBackbone(
++                    backbone_name, config.image_backbone.model_weights, config.image_size)
++                vit_dim = self.hist_image_model.num_features
++            else:
++                self.hist_image_model, vit_dim = build_image_backbone(backbone_name)
++            self.hist_pixelshuffle = None
++            self.hist_patch_size = 14
++            self.hist_tokenizer = Tokenizer(
++                num_tokens=config.get("tokenizer_num_tokens", None) or 256,
++                token_dim=config.get("tokenizer_token_dim", None) or 384,
++                vit_dim=vit_dim,
++                num_heads=config.get("tokenizer_num_heads", 4),
++            )
++
++        self._adapt_backbone(config)
++        if config.get("tokenizer_grad_checkpointing", False):
++            checkpoint_vit_blocks(self.hist_image_model)
++
++        # DINOv2's mask_token is only used during masked-image-modeling pretraining;
++        # our forward path never feeds a mask, so it would always end up as an
++        # unused DDP parameter.
++        if hasattr(self.hist_image_model, "mask_token"):
++            self.hist_image_model.mask_token.requires_grad = False
++
++        token_dim = self.hist_tokenizer.token_dim
++        self.token_proj = (
++            nn.Linear(token_dim, self.embed_dims)
++            if token_dim != self.embed_dims
++            else nn.Identity()
++        )
++
++    def _adapt_backbone(self, config) -> None:
++        """Apply tokenizer_mode to a built backbone + tokenizer: freeze, LoRA, or leave as is."""
++        if self.tokenizer_mode == "frozen":
++            for p in itertools.chain(
++                self.hist_image_model.parameters(),
++                self.hist_tokenizer.parameters(),
++            ):
++                p.requires_grad = False
++        elif self.tokenizer_mode == "lora":
++            rank = config.get("tokenizer_lora_rank", 32)
++            self._apply_backbone_lora(rank=rank, use_qkv=config.get("tokenizer_lora_qkv", False))
++            if config.get("tokenizer_lora_attention", False):
++                # The tokenizer frozen as well, adapted only through rank-`rank` LoRA on the q/v
++                # of its attentions (the cross-attention reading the ViT): every pretrained
++                # weight of the image branch stays put, as in BEVSeg's lora_tokenizer.
++                from lord.models.lora import apply_lora_attention
++                n = apply_lora_attention(self.hist_tokenizer, rank)
++                log.info("LoRA (rank %d, qv) on the tokenizer's attentions: %d trainable adapter "
++                         "params, rest of the tokenizer frozen", rank, n)
++
++    def _apply_backbone_lora(self, rank: int, use_qkv: bool = False) -> None:
++        """Freeze the backbone and add LoRA adapters to every block's attention.
++
++        Reuses ``_LoRA_qkv_timm`` from the drivoR image encoder: it only needs
++        ``blk.attn.qkv`` to be an ``nn.Linear``, which is true of the torch.hub DINOv2 the
++        SceneTokenizer carries as well as of the timm one it was written for. B is
++        zero-initialised (``reset_parameters``), so training starts exactly at the frozen
++        backbone and departs from it only as the adapters learn.
++
++        The tokenizer itself is left trainable: LoRA is about how much the BACKBONE may
++        move, and freezing the cross-attention that reads it would be a different
++        (and strictly weaker) experiment.
++        """
++        for p in self.hist_image_model.parameters():
++            p.requires_grad = False
++
++        blocks = getattr(self.hist_image_model, "blocks", None)
++        if blocks is None:
++            raise AttributeError(
++                f"{type(self.hist_image_model).__name__} has no .blocks; cannot apply LoRA"
++            )
++        # DINOv2 ViT-L's hub model nests blocks as a list of chunks (BlockChunk); flatten
++        # so the surgery reaches every real block on every variant.
++        flat = [b for b in blocks if hasattr(b, "attn")] or [
++            b for chunk in blocks for b in chunk if hasattr(b, "attn")
++        ]
++
++        self.lora_w_as, self.lora_w_bs = nn.ModuleList(), nn.ModuleList()
++        for blk in flat:
++            qkv = blk.attn.qkv
++            dim = qkv.in_features
++            a_q, b_q = nn.Linear(dim, rank, bias=False), nn.Linear(rank, dim, bias=False)
++            a_v, b_v = nn.Linear(dim, rank, bias=False), nn.Linear(rank, dim, bias=False)
++            a_k = nn.Linear(dim, rank, bias=False) if use_qkv else nn.Identity()
++            b_k = nn.Linear(rank, dim, bias=False) if use_qkv else nn.Identity()
++            adapters = [a_q, b_q, a_v, b_v] + ([a_k, b_k] if use_qkv else [])
++            for i, lin in enumerate(adapters):
++                (self.lora_w_as if i % 2 == 0 else self.lora_w_bs).append(lin)
++            # layer_norm_* default to None in _LoRA_qkv_timm but its forward calls them
++            # unconditionally, so they have to be Identity (use_layer_norm=False upstream).
++            blk.attn.qkv = _LoRA_qkv_timm(
++                qkv, a_q, b_q, a_v, b_v, a_k, b_k,
++                nn.Identity(), nn.Identity(), nn.Identity(),
++            )
++
++        for w_a in self.lora_w_as:
++            nn.init.kaiming_uniform_(w_a.weight, a=math.sqrt(5))
++        for w_b in self.lora_w_bs:
++            nn.init.zeros_(w_b.weight)
++        log.info(
++            "LoRA (rank %d, %s) on %d backbone blocks: %d trainable adapter params",
++            rank, "qkv" if use_qkv else "qv", len(flat),
++            sum(p.numel() for p in self.lora_w_as.parameters())
++            + sum(p.numel() for p in self.lora_w_bs.parameters()),
++        )
++
++    def _compute_hist_image_features(self, images: torch.Tensor) -> torch.Tensor:
++        """Run images through the LoRD tokenizer DINOv2 backbone.
++
++        Args:
++            images: (B, 3, H, W) — already ImageNet-normalised
++
++        Returns:
++            (B, N_patches, vit_dim)
++        """
++        im_feat = self.hist_image_model.forward_features(images)["x_norm_patchtokens"]
++        if self.hist_pixelshuffle is not None:
++            B, _, C = im_feat.shape
++            H_img, W_img = images.shape[2], images.shape[3]
++            r = self.hist_pixelshuffle.upscale_factor
++            H_p = H_img // (self.hist_patch_size * r)
++            W_p = W_img // (self.hist_patch_size * r)
++            im_feat = im_feat.transpose(1, 2).reshape(B, C, H_p, W_p)
++            im_feat = self.hist_pixelshuffle(im_feat)
++            im_feat = im_feat.flatten(2).transpose(1, 2)
++        return im_feat
++
+     def forward(self, features: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+         
+         # ego status and initial traj tokens
+@@ -125,7 +407,7 @@
+         scene_features = []
+         # image features
+         if self.num_cams > 0:
+-            
++
+             if "image" in features :
+                 img = features["image"]
+             elif "camera_feature" in features:
+@@ -133,8 +415,25 @@
+             else:
+                 raise ValueError
+ 
+-            scene_tokens = self.scene_embeds.repeat(batch_size, 1, 1, 1)
+-            image_scene_tokens = self.image_backbone(img, scene_tokens)
++            if self.tokenizer_mode == "img_encoder":
++                scene_tokens = self.scene_embeds.repeat(batch_size, 1, 1, 1)
++                image_scene_tokens = self.image_backbone(img, scene_tokens)
++            else:
++                # img: (B, N, 3, H, W)  cam_emb: (B, N, 6, Ph, Pw)
++                cam_emb = features["cam_emb"]
++                B, N, C, H, W = img.shape
++                images_flat = rearrange(img, 'b n c h w -> (b n) c h w')
++                cam_emb_flat = rearrange(cam_emb, 'b n c h w -> (b n) c h w')
++                if self.hist_grid_mask is not None:
++                    images_flat = self.hist_grid_mask(images_flat)
++
++                with torch.set_grad_enabled(self.tokenizer_mode != "frozen"):
++                    im_feat = self._compute_hist_image_features(images_flat)
++                    tokens = self.hist_tokenizer(
++                        im_feat, cam_emb_flat, merge_views=N
++                    )  # (B, num_tokens, token_dim)
++
++                image_scene_tokens = self.token_proj(tokens)  # (B, num_tokens, tf_d_model)
+ 
+             log.debug(f"Backbone image - {image_scene_tokens.shape}")
+             scene_features.append(image_scene_tokens)
+--- a/navsim/agents/drivoR/layers/image_encoder/dinov2_lora.py
++++ b/navsim/agents/drivoR/layers/image_encoder/dinov2_lora.py
+@@ -127,10 +127,14 @@
+         qkv = self.qkv(x)  # B,N,3*org_C
+         new_q = self.linear_b_q(self.linear_a_q(self.layernorm_q(x)))
+         new_v = self.linear_b_v(self.linear_a_v(self.layernorm_v(x)))
+-        #new_k = self.linear_b_k(self.linear_a_k(self.layernorm_k(x)))
+         qkv[:, :, : self.dim] += new_q
+         qkv[:, :, -self.dim :] += new_v
+-        #qkv[:, :, self.dim : 2 * self.dim] += new_k
++        # The k adapter was commented out here, so use_qkv=True built k adapters that never
++        # reached the loss -- and DDP aborts on unused parameters. Active only when they
++        # exist (nn.Identity otherwise), so the default q,v behaviour is unchanged.
++        if not isinstance(self.linear_a_k, nn.Identity):
++            new_k = self.linear_b_k(self.linear_a_k(self.layernorm_k(x)))
++            qkv[:, :, self.dim : 2 * self.dim] += new_k
+         return qkv
+ 
+ 
+--- a/navsim/common/dataclasses.py
++++ b/navsim/common/dataclasses.py
+@@ -24,6 +24,30 @@
+ )
+ 
+ NAVSIM_INTERVAL_LENGTH: float = 0.5
++class _LazyMapAPI:
++    """Stands in for a nuPlan map api and loads the real one on first attribute access.
++
++    Attribute access is forwarded, so callers use it exactly like the map (get_proximal_map
++    _objects, ...). Not an AbstractMap subclass: nothing in navsim type-checks scene.map_api,
++    and subclassing would require stubbing every abstract method.
++    """
++
++    def __init__(self, map_name: str):
++        self._map_name = map_name
++        self._api = None
++
++    def __getattr__(self, name):
++        # Only reached for attributes the proxy itself does not have.
++        if name.startswith("__") or name in ("_map_name", "_api"):
++            raise AttributeError(name)
++        if self._api is None:
++            self._api = get_maps_api(NUPLAN_MAPS_ROOT, "nuplan-maps-v1.0", self._map_name)
++        return getattr(self._api, name)
++
++    def __repr__(self):
++        return f"_LazyMapAPI({self._map_name!r}, loaded={self._api is not None})"
++
++
+ OPENSCENE_DATA_ROOT = os.environ.get("OPENSCENE_DATA_ROOT")
+ NUPLAN_MAPS_ROOT = os.environ.get("NUPLAN_MAPS_ROOT")
+ 
+@@ -395,9 +419,18 @@
+ 
+     @classmethod
+     def _build_map_api(cls, map_name: str) -> AbstractMap:
+-        """Helper classmethod to load map api from name."""
++        """Helper classmethod to load map api from name.
++
++        Returns a lazy handle: the map is read on first USE, not when the scene is built.
++        Loading a city map is ~17 s (pyogrio over the GPKG vector layers), cached per
++        process -- and a DataLoader worker is a fresh process every epoch unless workers are
++        persistent. So every worker re-read up to four city maps per epoch, 64 workers at a
++        time on an 8-GPU node, for ~17 min per loader start: more than validation itself,
++        and for nothing in drivoR, whose only map consumer (the BEV semantic target) is
++        disabled. Anything that does use scene.map_api gets the real map on first access.
++        """
+         assert map_name in MAP_LOCATIONS, f"The map name {map_name} is invalid, must be in {MAP_LOCATIONS}"
+-        return get_maps_api(NUPLAN_MAPS_ROOT, "nuplan-maps-v1.0", map_name)
++        return _LazyMapAPI(map_name)
+ 
+     @classmethod
+     def _build_annotations(cls, scene_frame: Dict) -> Annotations:
+--- a/navsim/common/dataloader.py
++++ b/navsim/common/dataloader.py
+@@ -1,12 +1,14 @@
+ from __future__ import annotations
+ 
+-from typing import Any, Dict, List
++from collections.abc import Mapping
++from typing import Any, Dict, Iterator, List
+ from pathlib import Path
+ 
+ from tqdm import tqdm
+ import pickle
+ import lzma
+ import yaml
++import numpy as np
+ 
+ from navsim.common.dataclasses import AgentInput, Scene, SceneFilter, SensorConfig
+ from navsim.planning.metric_caching.metric_cache import MetricCache
+@@ -150,6 +152,59 @@
+ 
+     return filtered_scenes
+ 
++class PackedScenes(Mapping):
++    """token -> frame-dict list, read-only, stored as pickled bytes in ONE buffer.
++
++    The plain dict holds millions of small Python objects (every frame's nested dicts, lists,
++    floats). DataLoader workers are forked from the process holding it, and reading an object writes
++    its reference count, which copies the page it sits on into the worker -- 64 KB pages on an
++    aarch64 kernel -- so over an epoch each loader ends up with a private copy of most of it (~5.6 GB
++    per loader on navtrain), which is what capped the loaders and PDM scorer workers
++    there. Here each unique frame is pickled once (scenes overlap: with frame_interval 1 every frame
++    belongs to num_frames scenes, and the plain dict shares those frame objects) into one bytes blob;
++    a scene is a row of frame indices. A lookup slices the blob through a memoryview -- no
++    per-frame object, so no refcount write and no page copy -- and unpickles fresh frames, which
++    no caller mutates.
++    """
++
++    def __init__(self, scenes: Dict[str, List[Dict[str, Any]]]):
++        frame_ids: Dict[int, int] = {}       # id(frame dict) -> index; scenes share frame objects
++        pieces: List[bytes] = []
++        rows: List[List[int]] = []
++        for frames in scenes.values():
++            row = []
++            for frame in frames:
++                i = frame_ids.get(id(frame))
++                if i is None:
++                    i = frame_ids[id(frame)] = len(pieces)
++                    pieces.append(pickle.dumps(frame, protocol=pickle.HIGHEST_PROTOCOL))
++                row.append(i)
++            rows.append(row)
++        self._row: Dict[str, int] = {token: r for r, token in enumerate(scenes)}
++        width = max((len(r) for r in rows), default=0)
++        self._frames = np.full((len(rows), width), -1, dtype=np.int64)
++        for r, row in enumerate(rows):
++            self._frames[r, : len(row)] = row
++        self._offsets = np.zeros(len(pieces) + 1, dtype=np.int64)
++        np.cumsum([len(b) for b in pieces], out=self._offsets[1:])
++        self._blob = b"".join(pieces)
++        scenes.clear()
++
++    def __getitem__(self, token: str) -> List[Dict[str, Any]]:
++        view = memoryview(self._blob)
++        return [pickle.loads(view[self._offsets[i] : self._offsets[i + 1]])
++                for i in self._frames[self._row[token]] if i >= 0]
++
++    def __contains__(self, token: object) -> bool:
++        return token in self._row
++
++    def __iter__(self) -> Iterator[str]:
++        return iter(self._row)
++
++    def __len__(self) -> int:
++        return len(self._row)
++
++
+ class SceneLoader:
+     """Simple data loader of scenes from logs."""
+ 
+@@ -178,6 +233,10 @@
+             #         yaml.dump({"invalid_tokens": invalid_token_paths}, f, default_flow_style=False)
+         else:
+             self.scene_frames_dicts = filter_scenes(data_path, scene_filter)
++        self.scene_frames_dicts = PackedScenes(self.scene_frames_dicts)
++        # The token list is fixed once loaded. Rebuilt per call it cost a 10^5-element list -- and a
++        # linear `in` -- per lookup, several lookups per training sample.
++        self._tokens: List[str] = list(self.scene_frames_dicts.keys())
+         self._sensor_blobs_path = sensor_blobs_path
+         self._scene_filter = scene_filter
+         self._sensor_config = sensor_config
+@@ -187,7 +246,7 @@
+         """
+         :return: list of scene identifiers for loading.
+         """
+-        return list(self.scene_frames_dicts.keys())
++        return self._tokens
+ 
+     def __len__(self) -> int:
+         """
+@@ -208,7 +267,7 @@
+         :param token: scene identifier string.
+         :return: scene dataclass
+         """
+-        assert token in self.tokens
++        assert token in self.scene_frames_dicts
+         return Scene.from_scene_dict_list(
+             self.scene_frames_dicts[token],
+             self._sensor_blobs_path,
+@@ -223,7 +282,7 @@
+         :param token: scene identifier string.
+         :return: agent input dataclass
+         """
+-        assert token in self.tokens
++        assert token in self.scene_frames_dicts
+         return AgentInput.from_scene_dict_list(
+             self.scene_frames_dicts[token],
+             self._sensor_blobs_path,
+--- a/navsim/planning/script/config/common/agent/drivoR.yaml
++++ b/navsim/planning/script/config/common/agent/drivoR.yaml
+@@ -1,6 +1,26 @@
+ _target_: navsim.agents.drivoR.drivor_agent.DrivoRAgent
+ 
+ config:
++  # Image branch. img_encoder = drivoR's own LoRA-DINOv2 encoder (the paper's model).
++  # frozen | lora | finetune = the LoRD tokenizer, with its backbone frozen, adapted with
++  # LoRA (the tokenizer trains), or fully trained.
++  tokenizer_mode: img_encoder
++  # Tokenizer initialisation: a SceneTokenizer checkpoint (null = a random tokenizer built from
++  # the sizes below on tokenizer_image_backbone). tokenizer_pretrained=false keeps the
++  # checkpoint's architecture but not its weights.
++  tokenizer_checkpoint: null
++  tokenizer_pretrained: true
++  tokenizer_image_backbone: timm/vit_small_patch14_reg4_dinov2.lvd142m # drivoR's own DINOv2
++  tokenizer_num_tokens: null # null = the checkpoint's, or 256 without one
++  tokenizer_token_dim: null # null = the checkpoint's, or 384 without one
++  tokenizer_num_heads: 4
++  tokenizer_patch_size: 14
++  # LoRA, rank 32 on q and v as drivoR's encoder (qkv=true adds k).
++  tokenizer_lora_rank: 32
++  tokenizer_lora_qkv: false
++  tokenizer_lora_attention: false # lora mode: also freeze the tokenizer, LoRA (same rank, q/v) on its cross-attention
++  tokenizer_grad_checkpointing: false # training: recompute each ViT block during backward, for big ViTs and many tiles (slower, far less GPU memory)
++  tokenizer_grid_mask: false # drivoR's GridMask augmentation, which img_encoder always applies
+ 
+   b2d: false # training for navsim
+ 
+@@ -43,6 +63,23 @@
+   ####################
+   # image branch params
+   image_size: [1148, 672] # input image size
++
++  # Tiled views (src/geometry/tiling.py), tokenizer modes only, image_size must be the tile
++  # size ([448, 224]). Each camera is warped from its native frame into tiles of tile_patches
++  # patches at the focal tiling_focal (900 ~ the untiled nuPlan input's 924), so a patch covers
++  # the same angle on every rig. Evaluation: the fixed grid of tiles of every loaded camera
++  # (nuPlan at 900: 3x3 per camera). Training: the train_* keys below.
++  tiling: false
++  tiling_focal: 900
++  tile_patches: [16, 32] # [rows, cols] -> 224x448 px
++  tiling_allow_upsample: false # permit cameras whose focal is below tiling_focal
++  tiling_source_distortion: false # render tiles through each camera's lens distortion (nuPlan k1 = -0.36) instead of reading it as an ideal pinhole
++  tiling_odd_rows: false # grid: true makes an even row count odd (a tile row on the horizon); off since 2026-11-01, lighter on Av2/WOD and no worse (nuPlan cameras: same 3x3 grid either way)
++  train_cameras: 4 # cameras per training sample: the front one + random others (null = all)
++  train_tiles: 20 # tiles at random poses per training sample, over its cameras (null = fixed grid)
++  train_front_tiles: null # of train_tiles, the front camera's quota; the rest split evenly over the others (null = all split evenly)
++  train_focal_jitter: 0.0 # training tile focal = tiling_focal * U(1 - j, 1 + j)
++  train_grid_pose_prob: 0.0 # train_tiles null only: prob. a camera's grid is redrawn at random poses
+   
+   image_backbone:
+     model_name: timm/vit_small_patch14_reg4_dinov2.lvd142m
+@@ -117,6 +154,12 @@
+   name: AdamW
+   base_lr: 5e-4
+   base_batch_size: 64
++  # Learning rate of the tokenizer's image backbone, as a multiple of base_lr. 1.0 keeps a
++  # single flat param group (correct for LoRA, whose adapters are new parameters, and the
++  # behaviour before this knob existed). A fully fine-tuned PRETRAINED backbone wants it
++  # well below 1 -- the tokenizer pretraining itself runs the backbone at lr/10.
++  backbone_lr_mult: 1.0
++  weight_decay: 0.01 # torch's AdamW default, which upstream drivoR trains with
+ scheduler_args: 
+   num_epochs: ${trainer.params.max_epochs}
+   dataset_size: 85000 # for navsim
+--- a/navsim/planning/script/config/pdm_scoring/default_run_pdm_score.yaml
++++ b/navsim/planning/script/config/pdm_scoring/default_run_pdm_score.yaml
+@@ -15,4 +15,4 @@
+   - _self_
+   - override train_test_split: navtest
+ 
+-metric_cache_path: ${oc.env:NAVSIM_EXP_ROOT}/metric_cache # path to metric cache
+\ No newline at end of file
++metric_cache_path: ${oc.env:NAVSIM_METRIC_CACHE_ROOT,${oc.env:NAVSIM_EXP_ROOT}}/metric_cache # path to metric cache
+\ No newline at end of file
+--- a/navsim/planning/script/config/pdm_scoring/default_run_pdm_score_from_submission.yaml
++++ b/navsim/planning/script/config/pdm_scoring/default_run_pdm_score_from_submission.yaml
+@@ -12,6 +12,6 @@
+   - default_scoring_parameters
+   - _self_
+ 
+-metric_cache_path: ${oc.env:NAVSIM_EXP_ROOT}/metric_cache # path to metric cache
++metric_cache_path: ${oc.env:NAVSIM_METRIC_CACHE_ROOT,${oc.env:NAVSIM_EXP_ROOT}}/metric_cache # path to metric cache
+ submission_file_path: ??? # path to submission file
+ output_dir: ???
+\ No newline at end of file
+--- a/navsim/planning/script/config/pdm_scoring/default_run_pdm_score_gpu.yaml
++++ b/navsim/planning/script/config/pdm_scoring/default_run_pdm_score_gpu.yaml
+@@ -16,4 +16,4 @@
+   - _self_
+   - override train_test_split: navtest
+ 
+-metric_cache_path: ${oc.env:NAVSIM_EXP_ROOT}/metric_cache # path to metric cache
+\ No newline at end of file
++metric_cache_path: ${oc.env:NAVSIM_METRIC_CACHE_ROOT,${oc.env:NAVSIM_EXP_ROOT}}/test_metric_cache # path to metric cache
+\ No newline at end of file
+--- a/navsim/planning/script/config/training/default_training.yaml
++++ b/navsim/planning/script/config/training/default_training.yaml
+@@ -12,9 +12,16 @@
+   - default_evaluation
+   - default_train_val_test_log_split
+   - agent: drivoR #navsim_agent
++  # Run identity -> wandb project/group/job_type/name/tags (see run/default.yaml).
++  # `run=debug` redirects to the debug project.
++  - run: default
+   - _self_
+ 
+ split: trainval
++# Train on the validation logs too, as upstream and the published checkpoints (navtrain, ~103k
++# samples). val/* is then a score on training data; false holds the val logs out (~85k samples),
++# which a run whose val/* selects a checkpoint or an ablation arm needs.
++train_on_val_logs: true
+ cache_path: ${oc.env:NAVSIM_EXP_ROOT}/navsim_cache_nommcv
+ use_cache_without_dataset: true # load the training samples from the cache. scene-filter will be ignored
+ force_cache_computation: false
+--- a/navsim/planning/script/run_pdm_score_multi_gpu.py
++++ b/navsim/planning/script/run_pdm_score_multi_gpu.py
+@@ -144,7 +144,7 @@
+         append_token_to_batch=True,
+     )
+     dataloader = DataLoader(dataset, **cfg.dataloader.params, shuffle=False)
+-    trainer = pl.Trainer(**cfg.trainer.params)
++    trainer = pl.Trainer(**cfg.trainer.params, logger=False)
+     predictions = trainer.predict(
+         AgentLightningModule(agent=agent),
+         dataloader,
+--- a/navsim/planning/script/run_training_full.py
++++ b/navsim/planning/script/run_training_full.py
+@@ -9,7 +9,7 @@
+ import hydra
+ import numpy as np
+ from hydra.utils import instantiate
+-from omegaconf import DictConfig
++from omegaconf import DictConfig, OmegaConf
+ from torch.utils.data import DataLoader
+ import torch.distributed as dist
+ import pytorch_lightning as pl
+@@ -19,6 +19,12 @@
+ from navsim.common.dataloader import SceneLoader
+ from navsim.planning.training.dataset import CacheOnlyDataset, Dataset
+ from navsim.planning.training.agent_lightning_module import AgentLightningModule
++from navsim.planning.script.wandb_utils import (
++    build_wandb_logger,
++    define_summary_metrics,
++    discover_pretrain_lineage,
++    log_hyperparameters,
++)
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -37,14 +43,38 @@
+     """
+     
+     print("Train without caching....")
++    # `train_on_val_logs` decides whether the validation logs are ALSO trained on.
++    #
++    # True is the upstream behaviour and makes val/* a training-set score: train and val
++    # are built from the same scene filter and differ only in log_names, so with the val
++    # logs on both sides every validation frame is a frame the model trained on (navtrain:
++    # 1192 train logs of which 214 are the val logs, 103288 train vs 18179 val samples).
++    # That is fine when val is only a progress read-out, and wrong the moment val/* is used
++    # to CHOOSE something -- a checkpoint, or an arm of an ablation -- because it then
++    # rewards whichever variant fits hardest.
++    train_log_names = list(cfg.train_logs)
++    if cfg.get("train_on_val_logs", False):
++        train_log_names += list(cfg.val_logs)
++    else:
++        # cfg.val_logs is the whole split's list; only those the scene filter also selects
++        # actually move, so the count reported here is the intersection (navtrain: 214 of 1381).
++        logger.info("Holding the validation logs out of training (train_on_val_logs=false)")
++
+     train_scene_filter: SceneFilter = instantiate(cfg.train_test_split.scene_filter)
+     if train_scene_filter.log_names is not None:
++        train_log_set = set(train_log_names)
+         train_scene_filter.log_names = [
+-            log_name for log_name in train_scene_filter.log_names if log_name in cfg.train_logs or log_name in cfg.val_logs 
++            log_name for log_name in train_scene_filter.log_names if log_name in train_log_set
+         ]
+     else:
+-        train_scene_filter.log_names = cfg.train_logs + cfg.val_logs
+-    
++        train_scene_filter.log_names = train_log_names
++    if not cfg.get("train_on_val_logs", False):
++        _selected = set(instantiate(cfg.train_test_split.scene_filter).log_names or [])
++        logger.info(
++            "  %d of the %d validation logs are in this scene filter and are held out",
++            len(_selected & set(cfg.val_logs)), len(cfg.val_logs),
++        )
++
+ 
+     print("len(train_scene_filter.log_names) ", len(train_scene_filter.log_names))
+ 
+@@ -73,8 +103,8 @@
+ 
+     train_data = Dataset(
+         scene_loader=train_scene_loader,
+-        feature_builders=agent.get_feature_builders(),
+-        target_builders=agent.get_target_builders(),
++        feature_builders=_training_builders(agent.get_feature_builders()),
++        target_builders=_training_builders(agent.get_target_builders()),
+         cache_path=cfg.cache_path,
+         force_cache_computation=cfg.force_cache_computation,
+     )
+@@ -90,6 +120,42 @@
+     return train_data, val_data
+ 
+ 
++def _training_builders(builders):
++    """The agent's feature (or target) builders, told they feed the TRAINING set.
++
++    Builders with a per-split behaviour (drivoR's train_* tiling keys: random cameras and tiles
++    in training, the fixed grid otherwise) expose set_split; validation and evaluation keep
++    their default. Never used with a feature cache: a cached random draw would be frozen.
++    """
++    for builder in builders:
++        if hasattr(builder, "set_split"):
++            builder.set_split("train")
++    return builders
++
++
++def _bind_memory(nodes: str) -> None:
++    """Bind this process's (and its children's) memory to the NUMA nodes in `nodes`, e.g. "0-3".
++
++    What `numactl --membind` does, for a process that was not started under it. Pages already
++    allocated stay where they are, so this has to run before anything large is loaded.
++    """
++    import ctypes
++
++    ids = set()
++    for part in nodes.split(","):
++        lo, _, hi = part.partition("-")
++        ids.update(range(int(lo), int(hi or lo) + 1))
++    nbits = 8 * ctypes.sizeof(ctypes.c_ulong)
++    mask = (ctypes.c_ulong * (max(ids) // nbits + 1))()
++    for i in ids:
++        mask[i // nbits] |= 1 << (i % nbits)
++    sys_set_mempolicy = {"aarch64": 237, "x86_64": 238}[os.uname().machine]
++    MPOL_BIND = 2
++    libc = ctypes.CDLL(None, use_errno=True)
++    if libc.syscall(sys_set_mempolicy, MPOL_BIND, mask, ctypes.c_ulong(len(mask) * nbits + 1)) != 0:
++        raise OSError(ctypes.get_errno(), f"set_mempolicy(MPOL_BIND, {nodes})")
++
++
+ @hydra.main(config_path=CONFIG_PATH, config_name=CONFIG_NAME, version_base=None)
+ def main(cfg: DictConfig) -> None:
+     """
+@@ -97,6 +163,26 @@
+     :param cfg: omegaconf dictionary
+     """
+ 
++    # With DRIVOR_SCORER=ray every DDP rank starts its own local ray cluster for the PDM scorer,
++    # so each rank needs its own session root (env.sh keys the base on the job id, this keys it
++    # on the rank). Kept short: ray puts a unix socket ~67 characters below it, and AF_UNIX
++    # paths cannot exceed 107.
++    _ray_base = os.environ.get("RAY_TMPDIR_BASE") or f"/tmp/r{os.environ.get('SLURM_JOB_ID', os.getpid())}"
++    os.environ["RAY_TMPDIR"] = f"{_ray_base}_{os.environ.get('LOCAL_RANK', os.environ.get('SLURM_LOCALID', '0'))}"
++    os.makedirs(os.environ["RAY_TMPDIR"], exist_ok=True)
++
++    # Machine limits, from the cluster's env.sh rather than the command line, so that queued jobs pick
++    # them up too. GH200 nodes: host memory bound to the LPDDR nodes (the GPUs' HBM is NUMA memory as well,
++    # and the kernel fills it once the CPU side is full), and loaders capped by that memory.
++    if os.environ.get("DRIVOR_MEMBIND"):
++        _bind_memory(os.environ["DRIVOR_MEMBIND"])
++        logger.info("memory bound to NUMA nodes %s", os.environ["DRIVOR_MEMBIND"])
++    if os.environ.get("DRIVOR_MAX_WORKERS"):
++        cap = int(os.environ["DRIVOR_MAX_WORKERS"])
++        if cfg.dataloader.params.num_workers > cap:
++            logger.info("dataloader num_workers %d -> %d (DRIVOR_MAX_WORKERS)", cfg.dataloader.params.num_workers, cap)
++            cfg.dataloader.params.num_workers = cap
++
+     pl.seed_everything(cfg.seed, workers=True)
+     logger.info(f"Global Seed set to {cfg.seed}")
+ 
+@@ -140,6 +226,19 @@
+     val_dataloader = DataLoader(val_data, **cfg.dataloader.params, shuffle=False,drop_last=True)
+     logger.info("Num validation samples: %d", len(val_data))
+ 
++    # The cosine horizon is ceil(dataset_size / global_batch) * max_epochs, and
++    # dataset_size shipped as the constant 85000 ("for navsim") -- wrong for navtrain as
++    # this repo loads it, and wronger still once the val logs are held out, in either case
++    # annealing the lr to zero before training ends. The training set knows its own size.
++    if OmegaConf.select(cfg, "agent.scheduler_args.dataset_size") is not None:
++        configured = cfg.agent.scheduler_args.dataset_size
++        if configured != len(train_data):
++            logger.info(
++                "cosine horizon: using the actual train size %d (config said %s)",
++                len(train_data), configured,
++            )
++        agent.scheduler_args.dataset_size = len(train_data)
++
+     logger.info("Building Trainer")
+ 
+     # automatically resume training
+@@ -163,7 +262,23 @@
+         cfg.train_ckpt_path = find_latest_checkpoint(search_pattern)
+         print("cfg.train_ckpt_path ", cfg.train_ckpt_path)
+ 
+-    trainer = pl.Trainer(**cfg.trainer.params, callbacks=agent.get_training_callbacks())
++    # Lineage first: run.pretrain_* is read off the tokenizer checkpoint's Hydra sidecar,
++    # so it is already filled in when the config reaches wandb.
++    discover_pretrain_lineage(cfg)
++    wandb_logger = build_wandb_logger(cfg, save_dir=str(cfg.output_dir))
++    # Keep the TensorBoard logger Lightning adds by default (it is what writes
++    # lightning_logs/version_*/checkpoints, which the auto-resume above globs for).
++    # No explicit version: Lightning already names it after SLURM_JOB_ID under Slurm, and
++    # passing the env var as a STRING makes `v_num` a string, which the progress bar then
++    # formats with `:.3f` and dies on.
++    loggers = [pl.loggers.TensorBoardLogger(save_dir=str(cfg.output_dir))]
++    if wandb_logger is not None:
++        loggers.append(wandb_logger)
++
++    trainer = pl.Trainer(**cfg.trainer.params, callbacks=agent.get_training_callbacks(),
++                         logger=loggers)
++    log_hyperparameters(wandb_logger, cfg)
++    define_summary_metrics(wandb_logger)
+ 
+     if cfg.validation_run:
+         logger.info("Starting Validation")
+--- a/navsim/planning/training/agent_lightning_module.py
++++ b/navsim/planning/training/agent_lightning_module.py
+@@ -1,5 +1,6 @@
+ from time import sleep
+ 
++import os
+ import numpy as np
+ import pytorch_lightning as pl
+ import torch
+@@ -37,12 +38,19 @@
+         """
+         features, targets = batch
+ 
+-        prediction = self.agent.forward(features)
++        if getattr(self.agent, "forward_takes_targets", False):
++            # agents whose losses are computed inside the forward pass (SparseDriveV2)
++            prediction = self.agent.forward(features, targets)
++        else:
++            prediction = self.agent.forward(features)
+         loss_dict = self.agent.compute_loss(features, targets, prediction)
+ 
+         if type(loss_dict) is dict:
++            # Training losses are logged from rank 0 alone: a per-step sync_dist all-reduce made every step wait
++            # for the slowest GPU just to log (~7% of a step). Validation still averages over ranks.
++            sync = logging_prefix != "train"
+             for key,value in loss_dict.items():
+-                self.log(f"{logging_prefix}/"+key, value, on_step=True, on_epoch=False, prog_bar=True, sync_dist=True)
++                self.log(f"{logging_prefix}/"+key, value, on_step=True, on_epoch=False, prog_bar=True, sync_dist=sync)
+             return loss_dict["loss"]
+         else:
+             return loss_dict
+@@ -56,6 +64,17 @@
+         """
+         return self._step(batch, "train")
+ 
++    _unused_param_check_done = False
++
++    def on_after_backward(self) -> None:
++        if AgentLightningModule._unused_param_check_done:
++            return
++        AgentLightningModule._unused_param_check_done = True
++        unused = [n for n, p in self.named_parameters() if p.requires_grad and p.grad is None]
++        print(f"[unused-param-check] {len(unused)} params have no grad after first backward:")
++        for n in unused:
++            print(f"  UNUSED: {n}")
++
+     def validation_step(self, batch: Tuple[Dict[str, Tensor], Dict[str, Tensor]], batch_idx: int):
+         """
+         Step called on validation samples
+@@ -69,8 +88,25 @@
+             predictions = self.agent.forward(features)
+             all_chosen_trajectories = predictions["trajectory"][:,None]
+             all_proposed_trajectories = predictions["proposals"]
+-            final_score, fake_best_score, proposal_scores, l2, trajectoy_scores = self.agent.compute_score(targets, all_chosen_trajectories)
+-            _, best_score, all_proposal_scores, _, _ = self.agent.compute_score(targets, all_proposed_trajectories)
++            if "pdm_score" in predictions:
++                # One scoring call instead of two. The model's trajectory IS a proposal --
++                # proposals[argmax(pdm_score)] (DrivoRModel.forward) -- and PDM scoring is
++                # per proposal (simulation, and progress normalised against the fixed PDM
++                # reference, not the other proposals), so its sub-scores are the ones the
++                # proposal call already computed. Scoring it separately doubled validation's
++                # scoring cost for identical numbers.
++                all_target = self.agent.compute_score(targets, all_proposed_trajectories, return_target_scores=True)
++                all_proposal_scores = all_target[:, :, -1]
++                best_score = all_proposal_scores.amax(dim=-1).mean()
++                chosen_idx = torch.argmax(predictions["pdm_score"], dim=1)
++                trajectoy_scores = all_target[torch.arange(len(all_target), device=all_target.device), chosen_idx]
++                final_score = trajectoy_scores[:, -1].mean()
++                proposal_scores = trajectoy_scores[:, -1:]  # (B, 1): the shape the 1-trajectory call returned
++                l2 = torch.linalg.norm(
++                    all_chosen_trajectories[:, 0] - targets["trajectory"], dim=-1)[:, :4].mean()
++            else:
++                final_score, fake_best_score, proposal_scores, l2, trajectoy_scores = self.agent.compute_score(targets, all_chosen_trajectories)
++                _, best_score, all_proposal_scores, _, _ = self.agent.compute_score(targets, all_proposed_trajectories)
+             mean_score=proposal_scores.mean()
+ 
+             logging_prefix="val"
+@@ -109,12 +145,28 @@
+             comfort=trajectoy_scores[:,4].mean()
+             self.log(f"{logging_prefix}/comfort", comfort, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True)
+ 
++            # Validation loss, the same loss and components as training (DRIVOR_VAL_LOSS=1, off by
++            # default: it scores the proposals a second time, the training loss needing key-agent
++            # targets the score-only call skips). With train/val loss side by side, overfitting
++            # shows as a val loss that turns up while the train loss keeps falling.
++            if os.environ.get("DRIVOR_VAL_LOSS", "0") == "1":
++                # Under val_loss/, not val/: the loss dict also returns "score" and "best_score",
++                # which this step already logs as val/score (on_step=True) and val/best_score,
++                # and Lightning refuses the same name logged twice with different arguments.
++                loss_dict = self.agent.compute_loss(features, targets, predictions)
++                if not isinstance(loss_dict, dict):
++                    loss_dict = {"loss": loss_dict}
++                for key, value in loss_dict.items():
++                    self.log(f"val_loss/{key}", value, on_step=False, on_epoch=True, sync_dist=True)
++
+             return final_score
+         else:
+             return self._step(batch, "val")
+ 
+     def configure_optimizers(self):
+         """Inherited, see superclass."""
++        if hasattr(self.agent, "set_trainer"):  # agents that size their schedule from the trainer (Latent-WAM + ours)
++            self.agent.set_trainer(self.trainer)
+         return self.agent.get_optimizers()
+     
+     def predict_step(self, batch: Tuple[Dict[str, Tensor], Dict[str, Tensor]], batch_idx: int):
+@@ -136,8 +188,10 @@
+                 _, _, final_scores, _, _ = self.agent.compute_score(targets, final_trajectories)
+                 ego_status = features["ego_status"]
+         result = {}
++        # Agents whose trajectory is not Trajectory's default 8 poses at 0.5 s (GTRS: 40 at 0.1 s) say so.
++        sampling = getattr(self.agent, "trajectory_sampling_for_eval", None)
+         for index, (pose, token) in enumerate(zip(poses.cpu().numpy(), tokens)):
+-            proposal = Trajectory(pose)
++            proposal = Trajectory(pose) if sampling is None else Trajectory(pose, sampling)
+             if self.for_viz:
+                 proposal_list = [proposal_list[index].cpu().numpy() for proposal_list in all_proposed_trajectories]
+                 result[token] = {
+--- a/nuplan-devkit/nuplan/database/common/db.py
++++ b/nuplan-devkit/nuplan/database/common/db.py
+@@ -115,7 +115,9 @@
+         if t not in self._session_pool[pid]:
+             # Turn on autocommit and autoflush so that the DB transaction history gets flushed to disk.
+             # Otherwise, the transaction history will be saved only in memory, leading to unbounded memory growth.
+-            self._session_pool[pid][t] = Session(bind=self.engine, autocommit=True, autoflush=True)
++            # SQLAlchemy 2.x removed autocommit (ArgumentError); the nuPlan DBs are only read here, so
++            # the session's implicit transaction is harmless.
++            self._session_pool[pid][t] = Session(bind=self.engine, autoflush=True)
+ 
+         return self._session_pool[pid][t]
+ 
+--- a/nuplan-devkit/nuplan/database/nuplan_db_orm/models.py
++++ b/nuplan-devkit/nuplan/database/nuplan_db_orm/models.py
+@@ -1,3 +1,7 @@
+ from sqlalchemy.ext.declarative import declarative_base
+ 
+-Base = declarative_base()
+\ No newline at end of file
++Base = declarative_base()
++# The ORM classes annotate relationships with plain types (`goal_ego_pose: EgoPose = relationship(...)`),
++# which SQLAlchemy 2.x rejects at class creation unless legacy annotations are allowed. Importing
++# nuplan_db_orm (py123d's nuPlan parser does) otherwise fails with MappedAnnotationError.
++Base.__allow_unmapped__ = True
+--- a/setup.py
++++ b/setup.py
+@@ -1,30 +1,37 @@
+-import os
++from setuptools import find_packages, setup
+ 
+-import setuptools
+-
+-# Change directory to allow installation from anywhere
+-script_folder = os.path.dirname(os.path.realpath(__file__))
+-os.chdir(script_folder)
+-
+-with open("requirements.txt") as f:
+-    requirements = f.read().splitlines()
+-
+-# Installs
+-setuptools.setup(
+-    name="navsim",
+-    version="1.1.0",
+-    author="University of Tuebingen",
+-    author_email="kashyap.chitta@uni-tuebingen.de",
+-    description="NAVSIM: Data-Driven Non-Reactive Autonomous Vehicle Simulation and Benchmarking",
+-    url="https://github.com/autonomousvision/navsim",
+-    python_requires=">=3.8",
+-    packages=setuptools.find_packages(script_folder),
+-    package_dir={"": "."},
+-    classifiers=[
+-        "Programming Language :: Python :: 3.9",
+-        "Operating System :: OS Independent",
+-        "License :: Free for non-commercial use",
++setup(
++    name="drivor",
++    packages=find_packages(),
++    install_requires=[
++        # nuplan requirements
++        "aioboto3",
++        "aiofiles",
++        "casadi",
++        "geopandas>=0.12.1",
++        "hydra-core==1.3.2",
++        "joblib",
++        "matplotlib",
++        "nest_asyncio",
++        "opencv-python-headless>=4.9",
++        "pandas",
++        "Pillow",
++        "psutil",
++        "pyarrow",
++        "pyinstrument",
++        "pyogrio",
++        "pyquaternion>=0.9.5",
++        "pytest",
++        "rasterio",
++        "ray",
++        "retry",
++        "rtree",
++        "scipy",
++        "selenium",
++        "Shapely>=2.0.0",
++        "sympy",
++        "tornado",
++        "tqdm",
++        "ujson",
+     ],
+-    license="apache-2.0",
+-    install_requires=requirements,
+ )

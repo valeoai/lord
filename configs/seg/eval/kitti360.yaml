@@ -1,0 +1,17 @@
+# Table 1 zero-shot evaluation overlay: KITTI-360 (perspective cameras).
+#   python -m lord.train configs/seg/<row>/finetune.yaml configs/seg/eval/kitti360.yaml
+# Scores ${output_dir}/checkpoints/last.ckpt of the row (the best nuScenes-val epoch).
+mode: validate
+eval_name: kitti360
+ckpt_path: ${output_dir}/checkpoints/last.ckpt
+trainer: {devices: 1}
+data:
+  batch_size: 4
+  val_dataset_config:
+    scene_filter:
+      datasets: [kitti360]
+      split_names: [kitti360_train]
+    tiling_source_distortion: true   # this dataset's cameras are stored distorted
+    # IoU over the BEV cells inside the cameras' horizontal field of view (this rig does not cover 360 degrees);
+    # one mask per log, shared by every method of Table 1
+    visibility_mask: assets/visibility/kitti360.npz

@@ -1,0 +1,93 @@
+# Ablation 'w/o pretraining': random tokenizer + decoder, DINOv2 ViT, 100-epoch finetune.
+#   python -m lord.train configs/seg/ablations/no_pretraining/finetune.yaml
+# Needs the random tokenizer first: python -m lord.tools.random_tokenizer configs/seg/lord_s/pretrain.yaml
+name: seg_no_pretraining_finetune
+runs_dir: ${oc.env:LORD_RUNS,runs}
+output_dir: ${runs_dir}/${name}
+mode: train
+seed: 12345
+float32_matmul_precision: high
+
+data:
+  _target_: lord.datasets.tokenizer_datamodule.TokenizerDataModule
+  dataset_class: {_target_: hydra.utils.get_class, path: lord.datasets.py123d_dataset.Py123dBEVVehicles}
+  collate_fn: {_target_: lord.datasets.im_pc_dataset.CollateBEV}
+  batch_size: 12
+  num_workers: 16
+  pin_memory: true
+  prefetch_factor: 4
+  persistent_workers: true
+  drop_last: true
+  train_dataset_config:
+    py123d_data_root: ${oc.env:PY123D_DATA_ROOT}
+    patch_size: 14
+    tiling: true
+    tiling_focal: 379.93
+    tile_patches: [8, 16]
+    scene_filter:
+      datasets: [nuscenes]
+      timestamp_threshold_s: 0.5
+    camera_ids: null
+    im_size: [112, 224]
+    vehicle_labels: [vehicle, two_wheeler]
+    bev_grid_shape: [200, 200]
+    fov_xyz:
+    - [-50, -50, -8]
+    - [50, 50, 8]
+    joint_pts_im_rotation: true
+    num_camera: 4
+    tiles_per_camera: 4
+    rig_shift_m: 2.0
+    ovie_prob: 0.3
+    ovie_dz_range: [-1.0, 1.0]
+    ovie_height_range: null
+    ovie_size: 512
+    ovie_min_cam_height: 0.3
+    ovie_max_missing: 0.02
+    ovie_scale: 2
+    untiled_rectify: false
+  val_dataset_config:
+    py123d_data_root: ${oc.env:PY123D_DATA_ROOT}
+    patch_size: 14
+    tiling: true
+    tiling_focal: 379.93
+    tile_patches: [8, 16]
+    scene_filter:
+      datasets: [nuscenes]
+      timestamp_threshold_s: 0.5
+    camera_ids: null
+    im_size: [112, 224]
+    vehicle_labels: [vehicle, two_wheeler]
+    bev_grid_shape: [200, 200]
+    fov_xyz:
+    - [-50, -50, -8]
+    - [50, 50, 8]
+    joint_pts_im_rotation: false
+    num_camera: null
+    untiled_rectify: false
+
+model:
+  _target_: lord.models.segment.BEVSeg
+  checkpoint_path: ${runs_dir}/seg_lord_s_random_init.ckpt
+  optimizer: {_target_: torch.optim.AdamW, _partial_: true, lr: 0.002, weight_decay: 0.0003}
+  scheduler: {_target_: lord.utils.scheduler.LinWarmup_ReciprocalSqrt_LinCoolDown, _partial_: true, warmup_end: 1,
+    cooldown_start: 2, timescale: 0.45}
+  tokenizer_lr: 0.0002
+  image_model_lr: 2.0e-05
+  ovie_ckpt: kyutai/ovie-512
+  ovie_compile: true
+  ovie_scale: 2
+  freeze_query_norm: false
+  ignore_index: 255
+  dice_weight: 1.0
+  pos_weight: 2.13
+  bev_grid_shape: [200, 200]
+  bev_fov:
+  - [-50, 50]
+  - [-50, 50]
+  log_on_step: false
+
+trainer: {min_epochs: 100, max_epochs: 100, accelerator: gpu, devices: 1, check_val_every_n_epoch: 1, accumulate_grad_batches: 1}
+
+checkpoint: {filename: 'epoch_{epoch:03d}', monitor: val/iou_vehicle, save_last: link, save_top_k: 1, mode: max,
+  auto_insert_metric_name: false}

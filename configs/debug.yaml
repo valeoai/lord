@@ -1,0 +1,12 @@
+# Overlay for a quick end-to-end check of any config: a few batches, 3 epochs, outputs under runs/debug/
+#   python -m lord.train configs/seg/lord_s/pretrain.yaml configs/debug.yaml
+runs_dir: ${oc.env:LORD_RUNS,runs}/debug
+trainer:
+  min_epochs: 1
+  max_epochs: 3   # the finetune schedule needs 1 warmup + 2 cooldown epochs
+  limit_train_batches: 4
+  limit_val_batches: 2
+  check_val_every_n_epoch: 1
+  num_sanity_val_steps: 0
+model:
+  scheduler: {warmup_end: 1}

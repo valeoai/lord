@@ -1,0 +1,11 @@
+# Debug planning runs: same taxonomy, kept out of the real wandb project.
+#
+#   python .../run_training_full.py run=debug
+
+defaults:
+  - default
+  - _self_
+
+debug: true
+project: lord-debug
+study: debug

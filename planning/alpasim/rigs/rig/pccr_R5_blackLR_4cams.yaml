@@ -1,0 +1,93 @@
+# @package _global_
+# PCCR R5 on AlpaSim's nuPlan track (planning/alpasim/make_pccr_rigs.py)
+# For the baselines, with no camera in the L0 and R0 slots: R5's side cameras look at +113 and -114 deg, not where the +-55 deg
+# cameras of those slots do on nuPlan, so the drivers give black side views, as for any camera a
+# rig lacks and as pccr_R2_blackF0_4cams.yaml. From pccr_R5_4cams.yaml, CAM_L0 and CAM_R0 removed, the rest untouched.
+runtime:
+  simulation_config:
+    cameras:
+    - logical_id: CAM_F0
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+    - logical_id: CAM_B0
+      frame_interval_us: 500000
+      height: 1080
+      width: 1920
+  extra_cameras:
+  - logical_id: CAM_F0
+    rig_to_camera:
+      translation_m:
+      - 1.761
+      - -0.0
+      - 0.9015
+      rotation_xyzw:
+      - -0.41562694
+      - 0.41562694
+      - -0.5720614
+      - 0.5720614
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 554.2563
+        - 554.2563
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920
+  - logical_id: CAM_B0
+    rig_to_camera:
+      translation_m:
+      - -0.519
+      - -0.0
+      - 0.2815
+      rotation_xyzw:
+      - 0.45451948
+      - 0.45451948
+      - -0.54167522
+      - -0.54167522
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 554.2563
+        - 554.2563
+        principal_point:
+        - 960.0
+        - 540.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+    resolution_hw:
+    - 1080
+    - 1920

@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.uv-cache/
+runs/
+external/
+wandb/
+planning/navsim/env.sh
+planning/alpasim/env.sh
+/env.sh

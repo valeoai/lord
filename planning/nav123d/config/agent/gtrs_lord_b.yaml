@@ -1,0 +1,23 @@
+# LoRD-B with GTRS-Dense's decoder at inference: the planner trained by planning/navsim/rows/gtrs_lord_b.sh.
+# The values describe that checkpoint (it is loaded strictly) and the evaluation protocol of the paper.
+_target_: lord_agents.nav123d_agent.LoRDAgent
+_convert_: none
+checkpoint_path: ???
+
+config:
+  decoder: gtrs_dense
+  # LoRD encoder: ViT-B and the tokenizer of configs/planning/lord_b/pretrain.yaml, LoRA of the NAVSIM training
+  tokenizer_image_backbone: dinov2_vitb14
+  tokenizer: {num_tokens: 256, token_dim: 384, cam_emb_dim: 6, mlp_ratio: 1, num_heads: 1, pooling_method: max}
+  tokenizer_lora_rank: 16
+  # Virtual cameras: the full grid of each camera
+  cameras: all                            # every pinhole camera of the rig
+  tiling_focal: 900
+  tile_patches: [16, 32]                  # rows, columns: 224 x 448 pixels
+  ray_origin_height_above_road: 0.4385    # nuPlan's rear axle, the origin of the rays in pretraining
+  # GTRS-Dense trajectory scorer (the published model, 16384-trajectory vocabulary)
+  tf_d_model: 256
+  tf_d_ffn: 1024
+  vadv2_head_nhead: 8
+  vadv2_head_nlayers: 3
+  vocab_size: 16384

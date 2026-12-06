@@ -1,0 +1,88 @@
+# Table 2 / LoRD-S, stage 1: distillation pretraining on PCCR Rig 1 (370 epochs).
+#   python -m lord.train configs/det/lord_s/pretrain.yaml
+name: det_lord_s_pretrain
+runs_dir: ${oc.env:LORD_RUNS,runs}
+output_dir: ${runs_dir}/${name}
+mode: train
+seed: 12345
+
+data:
+  _target_: lord.datasets.tokenizer_datamodule.TokenizerDataModule
+  dataset_class: {_target_: hydra.utils.get_class, path: lord.datasets.pccr_distill.PCCRDistill}
+  collate_fn: {_target_: lord.datasets.im_pc_dataset.CollateTokenizer}
+  batch_size: 8
+  num_workers: 16
+  pin_memory: true
+  prefetch_factor: 2
+  persistent_workers: true
+  drop_last: true
+  shuffle: true
+  train_dataset_config:
+    pccr_root: ${oc.env:PCCR_ROOT}
+    rigs: R1
+    im_size: [224, 448]
+    max_points: 20000
+    patch_size: 14
+    bev_grid_shape: [256, 256]
+    fov_xyz:
+    - [-64, -64, -8]
+    - [64, 64, 8]
+    voxel_size: 0.1
+    joint_pts_im_rotation: true
+    tiling_rungs: [549.4]
+    tile_rotate: true
+    tile_patches: [16, 32]
+    tiling_prefilter_k: 0.5
+    rig_shift_m: 2.0
+    ovie_prob: 0.5
+    ovie_dz_range: [0.0, 0.0]
+    ovie_height_range: [0.5, 3.5]
+    ovie_size: 512
+    ovie_min_cam_height: 0.3
+    ovie_max_missing: 0.02
+  val_dataset_config:
+    pccr_root: ${oc.env:PCCR_ROOT}
+    rigs: R1
+    im_size: [224, 448]
+    max_points: 50000
+    patch_size: 14
+    bev_grid_shape: [256, 256]
+    fov_xyz:
+    - [-64, -64, -8]
+    - [64, 64, 8]
+    voxel_size: 0.1
+    tiling_rungs: [549.4]
+    tiling_prefilter_k: 0.5
+    tile_patches: [16, 32]
+    tile_rotate: false
+
+model:
+  _target_: lord.models.tokenizer.SceneTokenizer
+  mix_tokens: 0.4
+  tokenizer: {_target_: lord.models.tokenizer.Tokenizer, _partial_: true, num_tokens: 2048, token_dim: 384, cam_emb_dim: 6,
+    mlp_ratio: 1, num_heads: 1, pooling_method: max}
+  image_backbone: dinov2_vits14
+  teacher_image_backbone: dinov2_vitl14
+  optimizer: {_target_: torch.optim.AdamW, _partial_: true, lr: 0.0001, weight_decay: 0.003}
+  image_model_lr: 1.0e-05
+  image_model_weight_decay: 0.003
+  scheduler: {_target_: lord.utils.scheduler.WarmupCosine, _partial_: true, warmup_end: 22, factor_min: 0}
+  ovie_ckpt: kyutai/ovie-512
+  ovie_compile: true
+  decoder:
+    _target_: lord.models.bev_loss.BevLossDecoder
+    _partial_: true
+    bev_size: [256, 256]
+    query_generator:
+      _target_: lord.models.modules.GlobalBEVQueryGeneratorMLP
+      _partial_: true
+      bev_fov:
+      - [-64, 64]
+      - [-64, 64]
+      hidden_dim: 384
+      num_layers: 2
+  log_on_step: false
+
+trainer: {min_epochs: 1, max_epochs: 370, accelerator: gpu, devices: 1, check_val_every_n_epoch: 1, precision: 16-mixed}
+
+checkpoint: {filename: last, save_last: false, save_top_k: 1, mode: min, every_n_epochs: 1, auto_insert_metric_name: false}

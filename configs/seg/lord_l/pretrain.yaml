@@ -1,0 +1,97 @@
+# Table 1 / LoRD-L, stage 1.
+#   python -m lord.train configs/seg/lord_l/pretrain.yaml
+name: seg_lord_l_pretrain
+runs_dir: ${oc.env:LORD_RUNS,runs}
+output_dir: ${runs_dir}/${name}
+mode: train
+seed: 12345
+
+data:
+  _target_: lord.datasets.tokenizer_datamodule.TokenizerDataModule
+  dataset_class: {_target_: hydra.utils.get_class, path: lord.datasets.py123d_dataset.Py123dDistill}
+  collate_fn: {_target_: lord.datasets.im_pc_dataset.CollateTokenizer}
+  batch_size: 8
+  num_workers: 16
+  pin_memory: true
+  prefetch_factor: 4
+  persistent_workers: false
+  drop_last: true
+  shuffle: true
+  train_dataset_config:
+    py123d_data_root: ${oc.env:PY123D_DATA_ROOT}
+    patch_size: 14
+    voxel_size: 0.1
+    tiling: true
+    tiling_focal: 379.93
+    tile_patches: [8, 16]
+    scene_filter:
+      datasets: [nuscenes]
+      timestamp_threshold_s: 0.5
+    camera_ids: null
+    im_size: [112, 224]
+    lidar_id: lidar_merged
+    max_points: 20000
+    bev_grid_shape: [256, 256]
+    fov_xyz:
+    - [-64, -64, -8]
+    - [64, 64, 8]
+    joint_pts_im_rotation: true
+    rig_shift_m: 2.0
+    teacher_tile_scale: 2
+    ovie_prob: 0.5
+    ovie_dz_range: [-1.0, 1.0]
+    ovie_height_range: null
+    ovie_size: 512
+    ovie_min_cam_height: 0.3
+    ovie_max_missing: 0.02
+  val_dataset_config:
+    py123d_data_root: ${oc.env:PY123D_DATA_ROOT}
+    patch_size: 14
+    voxel_size: 0.1
+    tiling: true
+    tiling_focal: 379.93
+    tile_patches: [8, 16]
+    scene_filter:
+      datasets: [nuscenes]
+      timestamp_threshold_s: 0.5
+    camera_ids: null
+    im_size: [112, 224]
+    lidar_id: lidar_merged
+    max_points: 50000
+    bev_grid_shape: [256, 256]
+    fov_xyz:
+    - [-64, -64, -8]
+    - [64, 64, 8]
+    teacher_tile_scale: 2
+
+model:
+  _target_: lord.models.tokenizer.SceneTokenizer
+  mix_tokens: 0.4
+  tokenizer: {_target_: lord.models.tokenizer.Tokenizer, _partial_: true, num_tokens: 2048, token_dim: 384, cam_emb_dim: 6,
+    mlp_ratio: 1, num_heads: 1, pooling_method: max}
+  image_backbone: dinov2_vitl14
+  teacher_image_backbone: dinov2_vitl14
+  optimizer: {_target_: torch.optim.AdamW, _partial_: true, lr: 5.0e-05, weight_decay: 0.003}
+  image_model_lr: 5.0e-06
+  image_model_weight_decay: 0.003
+  scheduler: {_target_: lord.utils.scheduler.WarmupCosine, _partial_: true, warmup_end: 3, factor_min: 0}
+  ovie_ckpt: kyutai/ovie-512
+  ovie_compile: true
+  decoder:
+    _target_: lord.models.bev_loss.BevLossDecoder
+    _partial_: true
+    bev_size: [256, 256]
+    query_generator:
+      _target_: lord.models.modules.GlobalBEVQueryGeneratorMLP
+      _partial_: true
+      bev_fov:
+      - [-64, 64]
+      - [-64, 64]
+      hidden_dim: 384
+      num_layers: 2
+  log_on_step: false
+
+trainer: {min_epochs: 1, max_epochs: 100, accelerator: gpu, devices: 1, check_val_every_n_epoch: 1, precision: 16-mixed,
+  accumulate_grad_batches: 1}
+
+checkpoint: {filename: 'epoch_{epoch:03d}', monitor: val/loss, save_last: true, save_top_k: 1, mode: min, auto_insert_metric_name: false}

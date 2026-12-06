@@ -1,0 +1,33 @@
+# LoRD-S with DrivoR's decoder at inference: the planner trained by planning/navsim/rows/drivor_lord_s.sh.
+# The values describe that checkpoint (it is loaded strictly) and the evaluation protocol of the paper.
+_target_: lord_agents.nav123d_agent.LoRDAgent
+_convert_: none
+checkpoint_path: ???
+
+config:
+  decoder: drivor
+  # LoRD encoder: ViT-S and the tokenizer of configs/planning/lord_s/pretrain.yaml, LoRA of the NAVSIM training
+  tokenizer_image_backbone: dinov2_vits14
+  tokenizer: {num_tokens: 256, token_dim: 384, cam_emb_dim: 6, mlp_ratio: 1, num_heads: 1, pooling_method: max}
+  tokenizer_lora_rank: 16
+  # Virtual cameras: the full grid of each camera
+  cameras: [pcam_f0, pcam_b0, pcam_l0, pcam_r0]   # nav123d: front, back, left, right, as in training. AlpaSim: every camera of the rig
+  tiling_focal: 900
+  tile_patches: [16, 32]                  # rows, columns: 224 x 448 pixels
+  ray_origin_height_above_road: 0.4385    # nuPlan's rear axle, the origin of the rays in pretraining
+  # DrivoR decoder (the published model)
+  tf_d_model: 256
+  tf_d_ffn: 1024
+  proposal_num: 64
+  num_poses: 8
+  ref_num: 4
+  scorer_ref_num: 4
+  refiner_num_heads: 1
+  refiner_ls_values: 0.0
+  # weights of the predicted sub-scores in the choice of the proposal
+  noc: 1.0
+  dac: 1.0
+  ddc: 0.0
+  ttc: 5.0
+  ep: 5.0
+  comfort: 2.0

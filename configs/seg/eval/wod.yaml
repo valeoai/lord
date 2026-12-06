@@ -1,0 +1,15 @@
+# Table 1 zero-shot evaluation overlay: Waymo Open Dataset perception, val.
+#   python -m lord.train configs/seg/<row>/finetune.yaml configs/seg/eval/wod.yaml
+# Scores ${output_dir}/checkpoints/last.ckpt of the row (the best nuScenes-val epoch).
+mode: validate
+eval_name: wod
+ckpt_path: ${output_dir}/checkpoints/last.ckpt
+trainer: {devices: 1}
+data:
+  batch_size: 4
+  val_dataset_config:
+    scene_filter:
+      datasets: [wod-perception]
+    # IoU over the BEV cells inside the cameras' horizontal field of view (this rig does not cover 360 degrees);
+    # one mask per log, shared by every method of Table 1
+    visibility_mask: assets/visibility/wod.npz
