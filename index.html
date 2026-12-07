@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Lord of the Rigs</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="description" content="LoRD is a scene tokenizer that encodes any camera rig into a fixed set of tokens, so driving models transfer to vehicles they were never trained on.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&family=Noto+Sans:ital,wght@0,400;0,600;0,700;1,400&display=swap">
+<link rel="stylesheet" href="style.css?v=4">
+<script type="importmap">{"imports":{"three":"./lib/build/three.module.js","three/addons/":"./lib/examples/jsm/"}}</script>
+</head>
+<body>
+<header class="top">
+  <h1>Lord of the Rigs:<br> One Tokenizer to Drive Them All</h1>
+  <p class="authors">
+    <span><a href="https://scholar.google.com/citations?user=9Mr--hUAAAAJ">Nicolas Sereyjol-Garros</a><sup>1,2</sup></span>
+    <span><a href="https://nerminsamet.github.io/">Nermin Samet</a><sup>1</sup></span>
+    <span><a href="https://aboulch.github.io/">Alexandre Boulch</a><sup>1</sup></span>
+    <span><a href="http://imagine.enpc.fr/~marletr/">Renaud Marlet</a><sup>1,2</sup></span>
+    <span><a href="https://vincentlepetit.github.io/">Vincent Lepetit</a><sup>2</sup></span>
+  </p>
+  <p class="affil"><span><sup>1</sup><a href="https://valeoai.github.io/">Valeo.ai</a>, Paris, France</span> <span><sup>2</sup>LIGM, CNRS, Univ Gustave Eiffel, ENPC, Institut Polytechnique de Paris, France</span></p>
+  <!-- TODO before release: the paper link (turn the span into <a class="btn" href="...">) and the arXiv number in the BibTeX -->
+  <div class="links">
+    <span class="btn soon"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M6 2h7v7h7v13H6z"/><path d="M15 2.4 19.6 7H15z"/></svg>Paper (soon)</span>
+    <a class="btn" href="https://github.com/valeoai/lord"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>Code</a>
+  </div>
+  <figure class="wide" id="teaserFig">
+    <div class="tv"><video id="teaser" muted loop playsinline autoplay controls preload="metadata" aria-label="Animation of the method: camera rigs, two lenses on the same scene, the split into virtual cameras, the scene tokens and a decoded trajectory"></video></div>
+    <div class="seg chapters" id="chapters" role="group" aria-label="Parts of the video">
+      <button type="button" data-t="0">Camera rigs</button><button type="button" data-t="4.6">Two lenses</button><button type="button" data-t="8.2">Virtual cameras</button><button type="button" data-t="17.4">Scene tokens</button><button type="button" data-t="23.4">Planning</button>
+    </div>
+    <figcaption><b>Overview of LoRD.</b> Each image is reprojected into virtual cameras that share the same intrinsics. The views of all cameras are compressed into one fixed-size set of scene tokens, from which a trajectory is decoded. The 65° view is a crop of the 104° KITTI-360 image, so both lenses see the same scene. The token colours are schematic and the path shown is the recorded one.</figcaption>
+  </figure>
+</header>
+
+<main>
+<h2>Abstract</h2>
+<p>Vision-centric autonomous driving models are typically developed for fixed camera configurations, limiting their generalization to vehicles with different camera rigs. Existing geometry-based approaches rely on explicit spatial representations that constrain architectural scalability, while geometry-agnostic models often struggle with camera variations. We introduce LoRD, a scalable transformer-based scene tokenizer that encodes arbitrary camera configurations into a fixed-size set of latent tokens. LoRD operates on canonical virtual cameras to improve robustness to intrinsic variations. We pretrain it by combining geometry-aware pretraining with camera-rig augmentation to learn spatially grounded representations without explicit geometric transformations at inference. Our experiments demonstrate that LoRD significantly improves cross-rig generalization across three distinct downstream tasks: 3D object detection, BEV vehicle segmentation, and end-to-end trajectory planning, on real-world and synthetic datasets.</p>
+
+<h2>Canonical virtual cameras</h2>
+<p>Differences in camera intrinsics change the apparent scale and the field of view of the scene. A model trained at one focal length therefore misjudges depth at another. This also holds for models that take the calibration as input, since their features are learned at the training focal lengths.</p>
+
+<figure id="rigFig">
+  <div class="rigbar">
+    <div class="seg" id="rigMode" role="group" aria-label="Cameras shown"><button type="button" data-v="0" aria-pressed="true">Native cameras</button><button type="button" data-v="1" aria-pressed="false">Virtual cameras</button></div>
+    <span class="hint">Drag to rotate</span>
+  </div>
+  <div class="rig3d" id="rig3d"><canvas tabindex="0" role="img" aria-label="The nine camera rigs of the paper in 3D, each camera drawn as a pyramid"></canvas><div class="labels" aria-hidden="true"></div></div>
+  <div class="rigs" id="rigs" hidden></div>
+  <figcaption><b>Camera rigs used in the paper.</b> Each pyramid is a camera and its depth is proportional to the focal length. Positions, orientations and horizontal fields of view come from the calibration files. Mounting heights are approximate. With virtual cameras, every camera is covered by 40° views that share the same intrinsics, so every rig becomes a set of identical views.</figcaption>
+</figure>
+
+<p>We reproject each image into virtual views that share canonical intrinsics <span class="math">K<sub>c</sub></span>. Each virtual camera keeps the optical centre of its source camera and differs only in orientation, so the view is obtained with a homography <span class="math">H = K<sub>c</sub> ΔR K<sub>n</sub><sup>−1</sup></span>, without depth estimation or learned view synthesis. The number of views is chosen to cover the field of view of the source camera. All views have the same intrinsics at training and at test time.</p>
+
+<figure id="vcFig">
+  <div class="vc">
+    <div class="pane">
+      <div class="head"><b>Native image</b><span>focal length <strong id="vcFocalN">352 px</strong></span></div>
+      <canvas id="vcNative" width="960" height="540" role="img" aria-label="The camera image resized to the network input"></canvas>
+    </div>
+    <div class="pane tune">
+      <div class="head"><b>Camera</b><span>field of view <strong><output id="vcFovOut" for="vcFov">65°</output></strong></span></div>
+      <input type="range" id="vcFov" min="30" max="89" step="1" value="65" aria-label="Camera field of view">
+      <div class="seg" id="vcPresets" role="group" aria-label="Lens presets">
+        <button type="button" data-fov="50">WOD 50°</button><button type="button" data-fov="65">nuScenes 65°</button><button type="button" data-fov="72">nuPlan 72°</button><button type="button" data-fov="89">wide 89°</button>
+      </div>
+      <svg id="vcTop" viewBox="-84 -100 168 108" role="img" aria-label="Top view of the camera field of view and of its virtual cameras"></svg>
+    </div>
+    <div class="pane">
+      <div class="head"><b>LoRD, virtual cameras</b><span id="vcCount">2 × 2 rotations of the camera</span></div>
+      <canvas id="vcFoot" width="960" height="540" role="img" aria-label="Footprints of the virtual cameras on the camera image"></canvas>
+    </div>
+    <div class="pane">
+      <div class="head"><b>LoRD, virtual views</b><span>focal length <strong>615 px</strong></span></div>
+      <canvas id="vcTiles" width="900" height="506" role="img" aria-label="The virtual views, all at the same focal length"></canvas>
+    </div>
+  </div>
+  <figcaption><b>Effect of the focal length.</b> Top, the native image resized to the network input, and the field of view of the camera seen from above (grey) with its virtual cameras (blue). Bottom, the virtual cameras on the image and the views they render, whose scale is constant. The camera is simulated by cropping a 90° nuScenes image. Focal lengths are for a 448-pixel-wide input and a 40° canonical view.</figcaption>
+</figure>
+
+<h2>Scene tokenizer</h2>
+<p>Each virtual view is encoded independently by a shared ViT. Each patch is associated with a Plücker ray expressed in the vehicle frame, which encodes the position and orientation of its camera. An MLP maps the ray to an embedding that is added to the patch feature. A shared bank of <span class="math">L</span> learnable queries then compresses each view into <span class="math">L</span> tokens with a cross-attention block.</p>
+<p>Because the same queries are used for every view, the token sets can be aggregated by element-wise max pooling. This operation is permutation invariant. The number of cameras and of virtual views can therefore vary while the output keeps a fixed size.</p>
+
+<figure>
+  <div class="scroll">
+  <svg viewBox="0 0 1160 292" role="img" aria-label="Pipeline: a camera image is split into virtual views, each encoded by a ViT, combined with ray embeddings, compressed by shared queries, and max-pooled into scene tokens that feed segmentation, detection and planning">
+    <defs>
+      <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--line)"/></marker>
+      <g id="tok"><rect x="-6" y="-3" width="50" height="40" rx="3" fill="var(--bg)" stroke="currentColor" stroke-width="1.2"/><path d="M2,3v28M11,3v28M20,3v28M29,3v28M38,3v28" stroke="currentColor" stroke-width="4" stroke-linecap="round" fill="none"/></g>
+    </defs>
+    <g fill="none" stroke="var(--line)" stroke-width="1.3" marker-end="url(#ah)">
+      <path d="M186,146H212"/><path d="M420,146H446"/><path d="M512,146H534"/><path d="M566,146H590"/><path d="M700,146H728"/><path d="M800,146H828"/><path d="M866,146H894"/>
+      <path d="M550,206V164"/><path d="M645,74V112"/>
+      <path d="M964,138C984,138 980,92 1002,92"/><path d="M964,146H1002"/><path d="M964,154C984,154 980,200 1002,200"/>
+    </g>
+    <text class="lbl" x="98" y="76" text-anchor="middle">one of the cameras</text>
+    <image href="assets/image.jpg" x="14" y="98" width="170" height="95.6" preserveAspectRatio="none"/>
+    <g transform="translate(14,193.6) scale(170,-95.6)" stroke-width="0.012" fill-opacity="0.12" stroke-linejoin="round">
+      <path d="M-0.025,1.072L0.609,0.986L0.593,0.505L-0.003,0.503z" fill="var(--ours)" stroke="var(--ours)"/>
+      <path d="M0.374,0.986L1.008,1.072L0.986,0.503L0.390,0.505z" fill="var(--rose)" stroke="var(--rose)"/>
+      <path d="M-0.003,0.524L0.593,0.522L0.609,0.041L-0.025,-0.045z" fill="var(--green)" stroke="var(--green)"/>
+      <path d="M0.390,0.522L0.986,0.524L1.008,-0.045L0.374,0.041z" fill="var(--amber)" stroke="var(--amber)"/>
+    </g>
+    <text class="sm" x="98" y="228" text-anchor="middle">its own lens and pose</text>
+    <text class="lbl" x="316" y="76" text-anchor="middle">virtual cameras</text>
+    <g stroke-width="2.4" fill="none">
+      <image href="assets/tile_00.jpg" x="216" y="96" width="98" height="47.5" preserveAspectRatio="none"/><rect x="216" y="96" width="98" height="47.5" stroke="var(--ours)"/>
+      <image href="assets/tile_01.jpg" x="320" y="96" width="98" height="47.5" preserveAspectRatio="none"/><rect x="320" y="96" width="98" height="47.5" stroke="var(--rose)"/>
+      <image href="assets/tile_10.jpg" x="216" y="149.5" width="98" height="47.5" preserveAspectRatio="none"/><rect x="216" y="149.5" width="98" height="47.5" stroke="var(--green)"/>
+      <image href="assets/tile_11.jpg" x="320" y="149.5" width="98" height="47.5" preserveAspectRatio="none"/><rect x="320" y="149.5" width="98" height="47.5" stroke="var(--amber)"/>
+    </g>
+    <text class="sm" x="316" y="228" text-anchor="middle">one calibration, four rotations</text>
+    <path d="M450,112L510,126V166L450,180z" fill="var(--frame)" stroke="var(--line)" stroke-width="1.3" stroke-linejoin="round"/>
+    <text class="lbl" x="479" y="151" text-anchor="middle">ViT</text>
+    <text class="sm" x="479" y="100" text-anchor="middle">shared</text>
+    <circle cx="550" cy="146" r="13" fill="var(--bg)" stroke="var(--line)" stroke-width="1.3"/><path d="M543,146h14M550,139v14" stroke="var(--line)" stroke-width="1.3"/>
+    <rect x="498" y="208" width="104" height="30" rx="4" fill="var(--frame)" stroke="var(--amber)" stroke-width="1.3"/>
+    <text class="lbl" x="550" y="228" text-anchor="middle">Plücker rays</text>
+    <text class="sm" x="550" y="258" text-anchor="middle">where each patch looks</text>
+    <rect x="592" y="114" width="106" height="64" rx="5" fill="var(--frame)" stroke="var(--line)" stroke-width="1.3"/>
+    <text class="lbl" x="645" y="142" text-anchor="middle">cross-</text><text class="lbl" x="645" y="161" text-anchor="middle">attention</text>
+    <rect x="583" y="42" width="124" height="30" rx="4" fill="var(--frame)" stroke="var(--line)" stroke-width="1.3"/>
+    <text class="lbl" x="645" y="62" text-anchor="middle"><tspan font-style="italic">L</tspan> shared queries</text>
+    <use href="#tok" x="752" y="120" color="var(--amber)"/><use href="#tok" x="747" y="125" color="var(--green)"/><use href="#tok" x="742" y="130" color="var(--rose)"/><use href="#tok" x="737" y="135" color="var(--ours)"/>
+    <text class="sm" x="764" y="204" text-anchor="middle">tokens of each view</text>
+    <circle cx="847" cy="146" r="17" fill="var(--bg)" stroke="var(--line)" stroke-width="1.3"/>
+    <text class="lbl" x="847" y="151" text-anchor="middle">max</text>
+    <text class="sm" x="847" y="116" text-anchor="middle">over all views</text>
+    <text class="lbl" x="929" y="76" text-anchor="middle">scene tokens</text>
+    <g transform="translate(905,121) scale(1.25)"><use href="#tok" color="var(--ours)"/></g>
+    <text class="sm" x="929" y="204" text-anchor="middle">always <tspan font-style="italic">L</tspan> tokens</text>
+    <g fill="var(--bg)" stroke="var(--line)" stroke-width="1.2"><rect x="1004" y="78" width="146" height="28" rx="4"/><rect x="1004" y="132" width="146" height="28" rx="4"/><rect x="1004" y="186" width="146" height="28" rx="4"/></g>
+    <text class="lbl" x="1077" y="97" text-anchor="middle">BEV segmentation</text><text class="lbl" x="1077" y="151" text-anchor="middle">3D detection</text><text class="lbl" x="1077" y="205" text-anchor="middle">planning</text>
+  </svg>
+  </div>
+  <figcaption><b>Scene tokenizer.</b> Here a nuScenes front camera is covered by four virtual views. Every view follows the same path. The token sets of all views of all cameras are max-pooled into the scene tokens, which feed the downstream tasks.</figcaption>
+</figure>
+
+<h2>Geometry-aware pretraining</h2>
+<p>The scene tokens have no explicit BEV grid. We use BEV feature prediction as a pretext task to associate image content with its spatial location. A lightweight decoder predicts, from the scene tokens, BEV targets built from a frozen DINOv2 teacher and LiDAR points. LiDAR serves only as pretraining supervision and the tokenizer remains camera-only.</p>
+<p>Training on a fixed rig may lead the tokenizer to memorize the mapping between image regions and BEV locations. We therefore apply the same random yaw rotation and horizontal translation to the camera poses and to the LiDAR points. The image is unchanged while its BEV target moves, so the tokenizer has to use the camera pose. Vertical camera translations are synthesized by a pretrained novel-view model.</p>
+
+<h2>Cross-rig generalization</h2>
+<p>We replace the perception module of existing methods by LoRD. Each model is trained on one dataset and evaluated zero-shot on other camera rigs.</p>
+
+<figure id="resFig">
+  <div class="spiders two" id="spiders"></div>
+  <div class="legend center"><span><i class="sw"></i>baseline</span><span><i class="sw o"></i>LoRD</span><span><b>bold</b>&nbsp;training rig</span></div>
+  <figcaption><b>Zero-shot transfer to unseen rigs.</b> Segmentation models are trained on nuScenes, detection models on Rig 1 of the PCCR benchmark and planners on nuPlan. Rigs R1-c6 to R1-t change one factor of Rig 1 (camera count, focal length, rotation, translation). For planning, the baseline is the same planner with its original perception. Open-loop scores are PDMS on nuPlan and EPDMS on the other datasets. Closed-loop scores are AlpaSim scores on the nuPlan track rendered with each rig.</figcaption>
+</figure>
+
+<figure id="rpFig">
+  <div class="replay">
+    <canvas id="rpMap" width="1200" height="900" role="img" aria-label="Top view of the scene with the path driven by each model"></canvas>
+    <div class="cams">
+      <div class="cam" style="--c: var(--rose)"><canvas id="rpCam_drivor" width="480" height="200"></canvas><span>Baseline</span><em hidden></em></div>
+      <div class="cam" style="--c: var(--amber)"><canvas id="rpCam_vrdrive" width="480" height="200"></canvas><span>VR-Drive</span><em hidden></em></div>
+      <div class="cam" style="--c: var(--ours)"><canvas id="rpCam_ours" width="480" height="200"></canvas><span>LoRD</span><em hidden></em></div>
+    </div>
+  </div>
+  <div class="ctl rpctl">
+    <button type="button" id="rpPlay">Replay</button>
+    <label for="rpTime">Time <input type="range" id="rpTime" min="0" max="5" step="0.05" value="5"> <output id="rpTimeOut" for="rpTime">5.0 s</output></label>
+  </div>
+  <figcaption><b>Closed-loop rollouts at a left turn on the KITTI-360 rig.</b> Left, the top view of the scene with the path driven by each model and the recorded trajectory (dashed). Right, the front camera frame received by each model. The baseline planner and VR-Drive leave the road. The same planner with LoRD follows the turn.</figcaption>
+</figure>
+
+<h2>Ablations</h2>
+<p>Each variant removes one component of LoRD-S and keeps the rest of the recipe, on BEV vehicle segmentation with models trained on nuScenes. Removing the virtual cameras causes the largest drops on rigs whose focal length differs from nuScenes. Removing the pose augmentations affects the rigs whose cameras are mounted at another height. Pretraining improves every rig.</p>
+<figure id="ablFig">
+  <div class="spiders two narrow" id="ablSpiders"></div>
+  <div class="legend center"><span><i class="sw"></i>without the component</span><span><i class="sw o"></i>LoRD-S</span><span><b>bold</b>&nbsp;training rig</span></div>
+  <figcaption><b>Ablations, vehicle IoU.</b> The letters f and h mark the datasets whose focal length or camera height differs from nuScenes.</figcaption>
+</figure>
+
+<h2 class="left">Acknowledgment</h2>
+<p>We are grateful to Gilles Puy for his valuable contributions to this work during his time at Valeo.ai; he is presently employed by Meta. We acknowledge EuroHPC Joint Undertaking for awarding the project ID EHPC-DEV-2026D07-192 access to Karolina, Czech Republic and the project ID EHPC-AIF-2026FL01-1113 access to Jupiter, Germany.</p>
+
+<h2 id="bibtex" class="left">BibTeX</h2>
+<pre class="bib">@article{sereyjol2026lord,
+  title   = {Lord of the Rigs: One Tokenizer to Drive Them All},
+  author  = {Sereyjol-Garros, Nicolas and Samet, Nermin and Boulch, Alexandre and Marlet, Renaud and Lepetit, Vincent},
+  journal = {arXiv preprint arXiv:XXXX.XXXXX},
+  year    = {2026}
+}</pre>
+</main>
+<footer>
+  <p>Camera images from nuScenes and KITTI-360. Closed-loop frames rendered by AlpaSim on nuPlan scenes.</p>
+  <p>Page layout after the <a href="https://github.com/nerfies/nerfies.github.io">Nerfies</a> project page.</p>
+</footer>
+<div id="tip" hidden></div>
+<script src="app.js?v=4"></script>
+<script type="module">
+/* the 3D rigs load when the figure comes near the viewport. Without WebGL the flat figure is shown instead */
+const el = document.getElementById('rig3d'), mode = document.getElementById('rigMode');
+const flat = () => { el.hidden = true; mode.parentNode.hidden = true; document.getElementById('rigs').hidden = false; };
+const go = () => import('./rigs3d.js?v=4').then((m) => {
+  const fig = m.init(el); window.rig3d = fig;
+  mode.addEventListener('click', (e) => {
+    const b = e.target.closest('button'); if (!b) return;
+    mode.querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b))); fig.setVirtual(b.dataset.v === '1');
+  });
+}).catch(flat);
+if ('IntersectionObserver' in window) {
+  const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); go(); } }, { rootMargin: '800px' });
+  io.observe(el);
+} else go();
+</script>
+</body>
+</html>
