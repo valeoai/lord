@@ -8,7 +8,7 @@ import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 const D2R = Math.PI / 180;
 const INK = 0x475569, BLUE = 0x2563EB, CAR = 0xE3E9EF, GLASS = 0x5C7688, TYRE = 0x1E293B;
 const IMGW = 1.5;                                          // width of every image plane (m): the depth of a frustum is its focal length
-const TH = 20 * D2R, TV = Math.atan(Math.tan(TH) / 2);     // half field of view of a virtual camera (the 40 deg view of the demo below)
+const TH = 20 * D2R, TV = Math.atan(Math.tan(TH) / 2);     // half field of view of a virtual camera (40 deg wide; the demo below uses the 44.4 deg of the training config)
 const DVF = 1.15;                                          // distance of the virtual image planes (m), the same for every camera
 const GX = 11, GZ = 10;                                    // spacing of the rigs: forward, lateral (m)
 

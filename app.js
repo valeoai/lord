@@ -57,21 +57,22 @@ function virtualCameras() {
   const nctx = nat.getContext('2d'), tctx = til.getContext('2d'), fctx = foot.getContext('2d');
   const WORLD_HFOV = 89.4, SW = 1200, SH = 675;         // the wide source, resampled to 1200 x 675
   const fW = (SW / 2) / Math.tan(WORLD_HFOV * D2R / 2);  // its focal length (px)
-  const TH = 20, TV = Math.atan(Math.tan(TH * D2R) / 2) / D2R;  // half field of view of the largest virtual camera (deg)
-  const TW = 900, THH = 506, GAP = 8, GROW = 1.04;
-  const WORLD_VFOV = 2 * Math.atan(Math.tan(WORLD_HFOV * D2R / 2) * 9 / 16) / D2R;
-  const fT = (THH - 2 * GAP) / (3 * 2 * Math.tan(WORLD_VFOV / 6 * D2R) * GROW);  // focal length of every virtual view (px), set by the tallest layout
+  const FC = 549.4, VW = 448, VH = 224;                 // canonical view: 448 x 224 px at a focal length of 549.4 px
+  const TH = Math.atan(VW / 2 / FC) / D2R, TV = Math.atan(VH / 2 / FC) / D2R;  // its half field of view (22.2 x 11.5 deg)
+  const TW = 900, THH = 506, GAP = 8, TOL = 0.05;
+  const TILE_W = Math.floor((TW - 2 * GAP) / 3 / 2) * 2, TILE_H = TILE_W / 2;  // size of a view on the canvas, the same in every layout (up to 3 x 3)
+  const fT = FC * TILE_W / VW;                           // focal length of every view on the canvas (px)
   til.width = TW; til.height = THH;
   let src = null, mean = [128, 128, 128], img = new Image();
 
   function layout(fov) {
     const vfov = 2 * Math.atan(Math.tan(fov * D2R / 2) * 9 / 16) / D2R;
-    const nc = Math.max(1, Math.ceil((fov / 2 - 0.05) / TH)), nr = Math.max(1, Math.ceil((vfov / 2 - 0.05) / TV));
-    const th = fov / 2 / nc, tv = vfov / 2 / nr, tiles = [];
-    const w = Math.round(2 * fT * Math.tan(th * D2R) * GROW), h = Math.round(2 * fT * Math.tan(tv * D2R) * GROW);
-    for (let r = 0; r < nr; r++) for (let c = 0; c < nc; c++)
-      tiles.push({ r, c, psi: 2 * th * (c - (nc - 1) / 2) * D2R, phi: -2 * tv * (r - (nr - 1) / 2) * D2R });
-    return { nc, nr, w, h, tiles, vfov, th };
+    // the views keep their size: their number covers the field of view, the outer ones end at the image edge, so they overlap
+    const nc = Math.max(1, Math.ceil((fov / 2 - TOL) / TH)), nr = Math.max(1, Math.ceil((vfov / 2 - TOL) / TV));
+    const centres = (n, half, t) => { const reach = Math.max(0, half - t); return Array.from({ length: n }, (_, i) => (n === 1 ? 0 : -reach + 2 * reach * i / (n - 1)) * D2R); };
+    const psis = centres(nc, fov / 2, TH), phis = centres(nr, vfov / 2, TV), tiles = [];
+    for (let r = 0; r < nr; r++) for (let c = 0; c < nc; c++) tiles.push({ r, c, psi: psis[c], phi: -phis[r] });
+    return { nc, nr, w: TILE_W, h: TILE_H, tiles, vfov, psis };
   }
   // direction, in the real camera, of the ray through (x, y, 1) of a virtual camera turned by yaw psi and pitch phi
   function ray(x, y, cp, sp, cy, sy) {
@@ -82,10 +83,10 @@ function virtualCameras() {
   function drawTop(fov, L) {
     const R = 92, r = 80, pt = (a, rad) => `${(rad * Math.sin(a)).toFixed(1)},${(-rad * Math.cos(a)).toFixed(1)}`, hf = fov * D2R / 2;
     let s = `<path d="M0,0L${pt(-hf, R)}A${R},${R} 0 0 1 ${pt(hf, R)}z" fill="var(--ink)" fill-opacity=".08" stroke="var(--line)" stroke-width=".8"/>`;
-    for (let c = 0; c < L.nc; c++) {
-      const psi = 2 * L.th * (c - (L.nc - 1) / 2) * D2R, t = L.th * D2R, d = r * Math.cos(t);
+    for (const psi of L.psis) {
+      const t = TH * D2R, d = r * Math.cos(t);
       const e = (sg) => `${(d * Math.sin(psi) + sg * r * Math.sin(t) * Math.cos(psi)).toFixed(1)},${(-d * Math.cos(psi) + sg * r * Math.sin(t) * Math.sin(psi)).toFixed(1)}`;
-      s += `<path d="M0,0L${e(-1)}L${e(1)}z" fill="var(--ours)" fill-opacity=".2" stroke="var(--ours)" stroke-width=".7" stroke-dasharray="2.5 2"/>` +
+      s += `<path d="M0,0L${e(-1)}L${e(1)}z" fill="var(--ours)" fill-opacity=".16" stroke="var(--ours)" stroke-width=".7" stroke-dasharray="2.5 2"/>` +
            `<path d="M${e(-1)}L${e(1)}" stroke="var(--ours)" stroke-width="2.4" stroke-linecap="round"/>`;
     }
     $('#vcTop').innerHTML = s + `<circle r="3" fill="var(--ink)" stroke="var(--bg)" stroke-width="1"/>`;
@@ -94,7 +95,7 @@ function virtualCameras() {
     const fov = +fovIn.value, half = Math.tan(fov * D2R / 2), L = layout(fov);
     $('#vcFovOut').textContent = fov + '°';
     $('#vcFocalN').textContent = Math.round(224 / half) + ' px';
-    $('#vcCount').textContent = L.tiles.length === 1 ? '1 virtual camera' : `${L.nc} × ${L.nr} rotations of the camera`;
+    $('#vcCount').textContent = L.tiles.length === 1 ? '1 virtual camera' : `${L.nc} × ${L.nr} overlapping views`;
     drawTop(fov, L);
     document.querySelectorAll('#vcPresets button').forEach((b) => b.setAttribute('aria-pressed', String(+b.dataset.fov === fov)));
     if (!src) return;
@@ -279,14 +280,20 @@ function replay(D) {
     $('#rpTimeOut').textContent = t.toFixed(1) + ' s';
   }
   function cross(x, y) { g.beginPath(); g.moveTo(x - 13, y - 13); g.lineTo(x + 13, y + 13); g.moveTo(x + 13, y - 13); g.lineTo(x - 13, y + 13); g.stroke(); }
-  function stop() { cancelAnimationFrame(raf); raf = 0; play.textContent = 'Replay'; }
-  play.addEventListener('click', () => {
-    if (raf) return stop();
-    const start = performance.now(); play.textContent = 'Pause';
-    const step = (now) => { t = Math.min(5, (now - start) / 1000); time.value = t; draw(); raf = t < 5 ? requestAnimationFrame(step) : (stop(), 0); };
+  const END = 5, HOLD = 1.4;                            // length of a rollout (s), pause on its last frame before the loop restarts
+  let want = !matchMedia('(prefers-reduced-motion: reduce)').matches, seen = false;   // want: the reader has not paused; seen: the figure is on screen
+  function stop() { cancelAnimationFrame(raf); raf = 0; play.textContent = 'Play'; }
+  function run() {
+    if (raf) return;
+    const start = performance.now() - (t >= END ? 0 : t) * 1000; play.textContent = 'Pause';
+    const step = (now) => { t = Math.min(END, ((now - start) / 1000) % (END + HOLD)); time.value = t; draw(); raf = requestAnimationFrame(step); };
     raf = requestAnimationFrame(step);
-  });
-  time.addEventListener('input', () => { stop(); t = +time.value; draw(); });
+  }
+  play.addEventListener('click', () => { want = !raf; want ? run() : stop(); });
+  time.addEventListener('input', () => { want = false; stop(); t = +time.value; draw(); });
+  if ('IntersectionObserver' in window)
+    new IntersectionObserver(([e]) => { seen = e.isIntersecting; seen && want ? run() : stop(); }, { threshold: 0.25 }).observe($('#rpFig'));
+  document.addEventListener('visibilitychange', () => { document.hidden ? stop() : (seen && want && run()); });
   for (const [name] of ORDER) { const im = new Image(); im.onload = () => { if (++loaded === 3) draw(); }; im.src = `assets/replay_${name}.jpg`; strips[name] = im; }
   redraws.push(draw); draw();
 }

@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Lord of the Rigs</title>
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="assets/favicon.png" type="image/png" sizes="64x64">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <meta name="claude:viewport-fit-sides" content="cover">
 <meta name="description" content="LoRD is a scene tokenizer that encodes any camera rig into a fixed set of tokens, so driving models transfer to vehicles they were never trained on.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -71,15 +74,15 @@
       <svg id="vcTop" viewBox="-84 -100 168 108" role="img" aria-label="Top view of the camera field of view and of its virtual cameras"></svg>
     </div>
     <div class="pane">
-      <div class="head"><b>LoRD, virtual cameras</b><span id="vcCount">2 × 2 rotations of the camera</span></div>
+      <div class="head"><b>LoRD, virtual cameras</b><span id="vcCount">2 × 2 overlapping views</span></div>
       <canvas id="vcFoot" width="960" height="540" role="img" aria-label="Footprints of the virtual cameras on the camera image"></canvas>
     </div>
     <div class="pane">
-      <div class="head"><b>LoRD, virtual views</b><span>focal length <strong>615 px</strong></span></div>
-      <canvas id="vcTiles" width="900" height="506" role="img" aria-label="The virtual views, all at the same focal length"></canvas>
+      <div class="head"><b>LoRD, virtual views</b><span>focal length <strong>549 px</strong></span></div>
+      <canvas id="vcTiles" width="900" height="506" role="img" aria-label="The virtual views, all at the same size and focal length"></canvas>
     </div>
   </div>
-  <figcaption><b>Effect of the focal length.</b> Top, the native image resized to the network input, and the field of view of the camera seen from above (grey) with its virtual cameras (blue). Bottom, the virtual cameras on the image and the views they render, whose scale is constant. The camera is simulated by cropping a 90° nuScenes image. Focal lengths are for a 448-pixel-wide input and a 40° canonical view.</figcaption>
+  <figcaption><b>Effect of the focal length.</b> Top, the native image resized to the network input, and the field of view of the camera seen from above (grey) with its virtual cameras (blue). Bottom, the virtual cameras on the image and the views they render. Every view has the same size and the same focal length, so a wider camera gets more views and neighbouring views overlap. The camera is simulated by cropping a 90° nuScenes image. Focal lengths are for a 448-pixel-wide input. A virtual view is 448 × 224 pixels and covers 44° × 23°.</figcaption>
 </figure>
 
 <h2>Scene tokenizer</h2>
@@ -158,16 +161,16 @@
   <div class="replay">
     <canvas id="rpMap" width="1200" height="900" role="img" aria-label="Top view of the scene with the path driven by each model"></canvas>
     <div class="cams">
-      <div class="cam" style="--c: var(--rose)"><canvas id="rpCam_drivor" width="480" height="200"></canvas><span>Baseline</span><em hidden></em></div>
+      <div class="cam" style="--c: var(--rose)"><canvas id="rpCam_drivor" width="480" height="200"></canvas><span>DrivoR</span><em hidden></em></div>
       <div class="cam" style="--c: var(--amber)"><canvas id="rpCam_vrdrive" width="480" height="200"></canvas><span>VR-Drive</span><em hidden></em></div>
       <div class="cam" style="--c: var(--ours)"><canvas id="rpCam_ours" width="480" height="200"></canvas><span>LoRD</span><em hidden></em></div>
     </div>
   </div>
   <div class="ctl rpctl">
-    <button type="button" id="rpPlay">Replay</button>
+    <button type="button" id="rpPlay">Play</button>
     <label for="rpTime">Time <input type="range" id="rpTime" min="0" max="5" step="0.05" value="5"> <output id="rpTimeOut" for="rpTime">5.0 s</output></label>
   </div>
-  <figcaption><b>Closed-loop rollouts at a left turn on the KITTI-360 rig.</b> Left, the top view of the scene with the path driven by each model and the recorded trajectory (dashed). Right, the front camera frame received by each model. The baseline planner and VR-Drive leave the road. The same planner with LoRD follows the turn.</figcaption>
+  <figcaption><b>Closed-loop rollouts at a left turn on the KITTI-360 rig.</b> Left, the top view of the scene with the path driven by each model and the recorded trajectory (dashed). Right, the front camera frame received by each model. DrivoR and VR-Drive leave the road. DrivoR with LoRD follows the turn.</figcaption>
 </figure>
 
 <h2>Ablations</h2>
@@ -194,7 +197,7 @@
   <p>Page layout after the <a href="https://github.com/nerfies/nerfies.github.io">Nerfies</a> project page.</p>
 </footer>
 <div id="tip" hidden></div>
-<script src="app.js?v=4"></script>
+<script src="app.js?v=5"></script>
 <script type="module">
 /* the 3D rigs load when the figure comes near the viewport. Without WebGL the flat figure is shown instead */
 const el = document.getElementById('rig3d'), mode = document.getElementById('rigMode');
