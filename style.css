@@ -108,7 +108,6 @@ svg .lbl { font-size: 14px; } svg .sm { font-size: 12.5px; fill: var(--line); }
 /* spider plots */
 .spiders { display: grid; gap: 1.6rem 1.2rem; }
 .spiders.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.spiders.narrow { max-width: 50rem; margin-inline: auto; }
 .sp { min-width: 0; text-align: center; font-size: .95rem; line-height: 1.35; color: var(--ink); }
 .sp b { display: block; font-weight: 600; }
 .sp .who { color: var(--line); font-size: .85rem; }

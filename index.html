@@ -173,14 +173,6 @@
   <figcaption><b>Closed-loop rollouts at a left turn on the KITTI-360 rig.</b> Left, the top view of the scene with the path driven by each model and the recorded trajectory (dashed). Right, the front camera frame received by each model. DrivoR and VR-Drive leave the road. DrivoR with LoRD follows the turn.</figcaption>
 </figure>
 
-<h2>Ablations</h2>
-<p>Each variant removes one component of LoRD-S and keeps the rest of the recipe, on BEV vehicle segmentation with models trained on nuScenes. Removing the virtual cameras causes the largest drops on rigs whose focal length differs from nuScenes. Removing the pose augmentations affects the rigs whose cameras are mounted at another height. Pretraining improves every rig.</p>
-<figure id="ablFig">
-  <div class="spiders two narrow" id="ablSpiders"></div>
-  <div class="legend center"><span><i class="sw"></i>without the component</span><span><i class="sw o"></i>LoRD-S</span><span><b>bold</b>&nbsp;training rig</span></div>
-  <figcaption><b>Ablations, vehicle IoU.</b> The letters f and h mark the datasets whose focal length or camera height differs from nuScenes.</figcaption>
-</figure>
-
 <h2 class="left">Acknowledgment</h2>
 <p>We are grateful to Gilles Puy for his valuable contributions to this work during his time at Valeo.ai; he is presently employed by Meta. We acknowledge EuroHPC Joint Undertaking for awarding the project ID EHPC-DEV-2026D07-192 access to Karolina, Czech Republic and the project ID EHPC-AIF-2026FL01-1113 access to Jupiter, Germany.</p>
 
@@ -197,7 +189,7 @@
   <p>Page layout after the <a href="https://github.com/nerfies/nerfies.github.io">Nerfies</a> project page.</p>
 </footer>
 <div id="tip" hidden></div>
-<script src="app.js?v=5"></script>
+<script src="app.js?v=6"></script>
 <script type="module">
 /* the 3D rigs load when the figure comes near the viewport. Without WebGL the flat figure is shown instead */
 const el = document.getElementById('rig3d'), mode = document.getElementById('rigMode');

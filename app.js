@@ -160,7 +160,7 @@ function virtualCameras() {
   redraws.push(draw); draw();
 }
 
-/* ---------- spider plots (numbers of Tables 1-4 and of the closed-loop figure of the paper) ---------- */
+/* ---------- spider plots (numbers of Tables 1-3 and of the closed-loop figure of the paper) ---------- */
 function spider(o) {
   const N = o.labels.length, R = 100, f1 = (v) => v.toFixed(1);
   const ang = (i) => (90 - i * 360 / N) * D2R;
@@ -201,20 +201,6 @@ function results() {
       base: [88.3, 80.1, 69.5, 79.8, 84.6, 57.9, 82.5, 79.6, 75.2, 79.7, 73.3, 75.0, 80.2, 84.8, 68.2, 85.8, 89.3],
       ours: [86.5, 80.5, 81.0, 78.3, 82.5, 80.1, 86.0, 80.0, 85.9, 86.7, 83.8, 86.0, 87.0, 86.9, 86.7, 87.1, 87.3], mean: ['Mean over the 17 rigs', 78.5, 84.3] },
   ].map(spider).join('');
-}
-
-/* ---------- ablations: LoRD-S against the variant without one component ---------- */
-function ablations() {
-  const labels = ['nuScenes', 'AV2', 'KITTI-360', 'nuPlan', 'WOD', 'PandaSet', 'NCore'];
-  const tags = ['', '', 'f', 'h', 'f, h', 'f, h', 'f, h'];
-  const full = [39.9, 35.9, 39.0, 36.3, 31.4, 30.2, 27.2];
-  $('#ablSpiders').innerHTML = [
-    ['Without virtual cameras', [36.6, 23.3, 5.6, 30.3, 15.9, 11.6, 10.2], 16.2],
-    ['Without pose augmentation', [37.5, 27.8, 33.4, 26.4, 14.4, 19.4, 16.7], 23.0],
-    ['Without vertical novel views', [39.3, 34.5, 38.4, 30.6, 24.3, 24.6, 25.2], 29.6],
-    ['Without pretraining', [32.7, 28.4, 26.7, 28.8, 25.1, 23.6, 20.6], 25.5],
-  ].map(([title, base, m]) => spider({ title, names: ['without', 'LoRD-S'], lo: 0, hi: 45, rings: [15, 30], box: '-178 -132 356 262', ringSide: -0.5,
-    labels, tags, base, ours: full, mean: ['Unseen rigs', m, 33.3] })).join('');
 }
 
 /* ---------- tooltips ---------- */
@@ -298,7 +284,7 @@ function replay(D) {
   redraws.push(draw); draw();
 }
 
-teaser(); drawRigs(); virtualCameras(); results(); ablations(); tooltips();
+teaser(); drawRigs(); virtualCameras(); results(); tooltips();
 fetch('assets/replay.json').then((r) => r.json()).then(replay).catch(() => { $('#rpFig').hidden = true; });
 const again = () => redraws.forEach((f) => f());
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', again);
