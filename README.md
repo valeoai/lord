@@ -11,8 +11,8 @@
 <sup>1</sup>[Valeo.ai](https://valeoai.github.io/), Paris, France &nbsp;&nbsp;
 <sup>2</sup>LIGM, CNRS, Univ Gustave Eiffel, ENPC, Institut Polytechnique de Paris, France
 
-[![arXiv](https://img.shields.io/badge/arXiv-XXXX.XXXXX-b31b1b.svg)](https://arxiv.org/abs/XXXX.XXXXX)
-[![Project page](https://img.shields.io/badge/project%20page-coming%20soon-2563EB.svg)](https://valeoai.github.io/publications/lord/)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.09726-b31b1b.svg)](https://arxiv.org/abs/2612.09726)
+[![Project page](https://img.shields.io/badge/Project-Page-2563EB.svg)](https://valeoai.github.io/lord/)
 [![Licence](https://img.shields.io/badge/licence-Apache--2.0-blue.svg)](LICENSE)
 
 <img src="assets/teaser.png" alt="Rig diversity, native versus virtual cameras, and results across rigs" width="100%">
@@ -297,7 +297,7 @@ Germany.
 @article{sereyjol2026lord,
   title   = {Lord of the Rigs: One Tokenizer to Drive Them All},
   author  = {Sereyjol-Garros, Nicolas and Samet, Nermin and Boulch, Alexandre and Marlet, Renaud and Lepetit, Vincent},
-  journal = {arXiv preprint arXiv:XXXX.XXXXX},
+  journal = {arXiv preprint arXiv:2612.09726},
   year    = {2026}
 }
 ```
